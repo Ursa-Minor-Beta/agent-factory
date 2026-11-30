@@ -7,6 +7,7 @@ import { LlmNode } from './llm/index.js';
 import { HttpNode } from './http.js';
 import { AgentNode } from './agent.js';
 import { BranchNode } from './branch.js';
+import { HumanNode } from './human.js';
 import {
   MemoryStoreNode,
   MemorySearchNode,
@@ -31,6 +32,7 @@ nodeRegistry.set('memory-store', new MemoryStoreNode());
 nodeRegistry.set('memory-search', new MemorySearchNode());
 nodeRegistry.set('memory-update', new MemoryUpdateNode());
 nodeRegistry.set('memory-delete', new MemoryDeleteNode());
+nodeRegistry.set('human', new HumanNode());
 
 export function getNode(type: NodeType): BaseNode {
   const node = nodeRegistry.get(type);

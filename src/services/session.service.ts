@@ -10,8 +10,8 @@ import type { IUserSecretRepository } from '../domain/interfaces/repositories/IU
 import type { IUserVariableRepository } from '../domain/interfaces/repositories/IUserVariableRepository.js';
 import type { Session, SessionStatus } from '../domain/entities/Session.js';
 import type { Agent } from '../domain/entities/Agent.js';
-import type { Message, ToolCall } from '../domain/entities/Message.js';
-import type { Run, RunTrigger } from '../domain/entities/Run.js';
+import type { Message, ToolCall, CreateMessageDTO } from '../domain/entities/Message.js';
+import type { Run, RunTrigger, HumanInputRequest } from '../domain/entities/Run.js';
 import type { ExecutedToolCall } from '../engine/nodes/llm/types.js';
 import { resolveRunOutput } from '../utils/node-ref.js';
 import type { ProviderConfig } from '../engine/nodes/base.js';
@@ -24,6 +24,10 @@ import { UserVariableService } from './user-variable.service.js';
 import { NotFoundError, ForbiddenError, AgentExecutionError } from '../utils/errors.js';
 
 const CANCELLED_RUN_MESSAGE = 'previous turn was stopped by the user';
+
+// Content of a 'waiting' message: the human node prompts (content is required)
+const waitingContent = (waiting: HumanInputRequest[]): string =>
+  waiting.map((r) => r.prompt).join('\n\n') || 'Waiting for human input';
 
 /**
  * Result of session initialization
@@ -76,6 +80,8 @@ export interface ChatResult {
   runId: string;
   isNewSession: boolean;
   cancelled?: boolean;
+  /** Run paused on human nodes - answer them via POST /api/runs/:runId/human-input/:nodeId */
+  waiting?: HumanInputRequest[];
 }
 
 export interface ChatStreamInit {
@@ -236,6 +242,11 @@ export class SessionService {
       };
     }
 
+    // Paused on human nodes - the reply is saved when the resumed run finishes
+    if (result.status === 'waiting') {
+      return this.waitingResult(session, effectiveSessionId, run.id, isNewSession, result.waitingFor);
+    }
+
     // Resolve nodeRef references to actual values, then extract text response
     const resolvedOutput = resolveRunOutput(finalRun);
     const responseText = this.extractTextResponse(resolvedOutput);
@@ -283,7 +294,7 @@ export class SessionService {
   /**
    * Start a chat session with streaming support.
    * Returns immediately with runId so client can cancel.
-   * Call finalize() when run completes to save messages and get final result.
+   * finalize() waits for the run (or its pause on human nodes), saves messages and returns the result.
    */
   async chatStream(
     userId: string,
@@ -356,11 +367,12 @@ export class SessionService {
         isNewSession,
       },
       finalize: async (): Promise<ChatResult> => {
+        // Wait first - finalize() may be called right after the run starts
+        const completionResult = await completion;
         const storedRun = await this.runRepo.findById(run.id);
         if (!storedRun) {
           throw new Error('Run not found');
         }
-        const completionResult = await completion;
         const finalRun = withCompletionResult(storedRun, completionResult);
 
         // Handle cancelled
@@ -381,6 +393,11 @@ export class SessionService {
           const errorMessage = finalRun.error ?? completionResult.error ?? 'Agent execution failed';
           await this.saveFailedRunMessage(session, incognitoSession, finalRun, errorMessage);
           throw new AgentExecutionError(errorMessage, run.id);
+        }
+
+        // Paused on human nodes - the reply is saved when the resumed run finishes
+        if (completionResult.status === 'waiting') {
+          return this.waitingResult(session, effectiveSessionId, run.id, isNewSession, completionResult.waitingFor);
         }
 
         // Get response
@@ -712,6 +729,96 @@ export class SessionService {
         status: typeof tc.result === 'object' && tc.result !== null && 'error' in tc.result ? 'failed' as const : 'completed' as const,
       }));
     return toolCalls.length > 0 ? toolCalls : undefined;
+  }
+
+  /**
+   * Run paused on human nodes: save a 'waiting' assistant message (the prompts) so the
+   * chat history can show the pending question. It is replaced when the resumed run finishes.
+   */
+  private async waitingResult(
+    session: Session | null,
+    sessionId: string | null,
+    runId: string,
+    isNewSession: boolean,
+    waitingFor: HumanInputRequest[] | undefined
+  ): Promise<ChatResult> {
+    const waiting = waitingFor ?? [];
+    if (session) {
+      await this.saveRunMessage(session.id, runId, {
+        content: waitingContent(waiting),
+        status: 'waiting',
+        waitingFor: waiting,
+      });
+    }
+    return { sessionId, response: '', files: [], runId, isNewSession, waiting };
+  }
+
+  /**
+   * Reconcile a chat run's 'waiting' message with the run's current state and return the chat result
+   * (same shape as chat()). Used for everything after the first pause - resumed run finishing or
+   * pausing again, cancel while waiting - where no chat() call is around to save messages.
+   * Only updates an existing 'waiting' message, never creates one: the turn that started the run
+   * owns message creation, so the two can't produce duplicates.
+   * Throws AgentExecutionError if the run failed. Returns null for runs outside a chat session.
+   */
+  async reconcileRunMessage(run: Run): Promise<ChatResult | null> {
+    if (!run.sessionId) {
+      return null;
+    }
+    const base = { sessionId: run.sessionId, runId: run.id, isNewSession: false };
+    const updateWaiting = (data: Pick<CreateMessageDTO, 'content' | 'toolCalls' | 'files' | 'status' | 'waitingFor'>) =>
+      this.messageRepo.updateWaitingByRunId(run.id, data);
+
+    switch (run.status) {
+    case 'waiting': {
+      const waiting = run.waitingFor ?? [];
+      await updateWaiting({ content: waitingContent(waiting), status: 'waiting', waitingFor: waiting });
+      return { ...base, response: '', files: [], waiting };
+    }
+    case 'failed': {
+      const errorMessage = run.error ?? 'Agent execution failed';
+      await updateWaiting({ content: errorMessage, toolCalls: this.collectToolCalls(run), status: 'failed' });
+      throw new AgentExecutionError(errorMessage, run.id);
+    }
+    case 'cancelled':
+      await updateWaiting({ content: CANCELLED_RUN_MESSAGE, status: 'cancelled' });
+      return { ...base, response: '', files: [], cancelled: true };
+    case 'completed': {
+      const responseText = this.extractTextResponse(resolveRunOutput(run));
+      const fileRefs = run.files ?? [];
+      await updateWaiting({
+        content: responseText,
+        toolCalls: this.collectToolCalls(run),
+        files: fileRefs.length > 0 ? fileRefs : undefined,
+        status: 'completed',
+      });
+      return { ...base, response: responseText, files: this.toExtractedFiles(fileRefs) };
+    }
+    default:
+      return null;
+    }
+  }
+
+  /**
+   * Update the run's 'waiting' assistant message or create the message
+   */
+  private async saveRunMessage(
+    sessionId: string,
+    runId: string,
+    data: Pick<CreateMessageDTO, 'content' | 'toolCalls' | 'files' | 'status' | 'waitingFor'>
+  ): Promise<void> {
+    const updated = await this.messageRepo.updateWaitingByRunId(runId, data);
+    if (!updated) {
+      await this.messageRepo.create({ sessionId, runId, role: 'assistant', ...data });
+    }
+  }
+
+  private toExtractedFiles(fileRefs: string[]): ExtractedFile[] {
+    return fileRefs.map((ref) => ({
+      mimeType: 'application/octet-stream', // Will be resolved when fetching
+      data: '', // Data is in DB, not returned here
+      field: ref.split(':')[2] ?? 'file',
+    }));
   }
 
   /**

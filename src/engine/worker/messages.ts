@@ -1,5 +1,8 @@
 import type { Agent } from '../../domain/entities/Agent.js';
-import type { NodeState } from '../../domain/entities/Run.js';
+import type { NodeState, HumanInputRequest, HumanInputResponse } from '../../domain/entities/Run.js';
+import type { RunCheckpoint } from '../suspend.js';
+
+export type { RunCheckpoint };
 import type { ProviderConfig } from '../nodes/index.js';
 import type { SubAgentNodeEvent, ClientToolCall, ToolCallEvent } from '../nodes/base.js';
 import type { ClientToolDefinition } from '../tools/types.js';
@@ -42,6 +45,14 @@ export interface WorkerExecutionConfig {
   maxParallelNodes?: number;
   /** Tools executed by the client (UI); results arrive via 'client-tool-result' */
   clientTools?: ClientToolDefinition[];
+  /** Continue a waiting run from its checkpoint instead of starting from scratch */
+  resume?: ResumeConfig;
+}
+
+export interface ResumeConfig {
+  checkpoint: RunCheckpoint;
+  /** Answers to human nodes by request id (HumanInputRequest.id) - passed down to sub-agent runs */
+  humanResponses: Record<string, HumanInputResponse>;
 }
 
 /**
@@ -64,6 +75,7 @@ export type WorkerMessage =
   | { type: 'subagent-node'; event: SubAgentNodeEvent }
   | { type: 'client-tool-call'; call: ClientToolCall }
   | { type: 'tool-call'; event: ToolCallEvent }
+  | { type: 'waiting'; waitingFor: HumanInputRequest[] }
   | { type: 'completed';output: Record<string, unknown>; files?: string[] }
   | { type: 'failed'; error: string }
   | { type: 'cancelled' };
@@ -92,6 +104,7 @@ export function isWorkerMessage(msg: unknown): msg is WorkerMessage {
     m.type === 'subagent-node' ||
     m.type === 'client-tool-call' ||
     m.type === 'tool-call' ||
+    m.type === 'waiting' ||
     m.type === 'completed' ||
     m.type === 'failed' ||
     m.type === 'cancelled'

@@ -1,5 +1,7 @@
 import mongoose, { Schema, Document } from 'mongoose';
 import type { MessageRole, MessageStatus, ToolCall } from '../../../../domain/entities/Message.js';
+import { MESSAGE_STATUSES } from '../../../../domain/entities/Message.js';
+import type { HumanInputRequest } from '../../../../domain/entities/Run.js';
 
 export interface MessageDocument extends Document {
   _id: mongoose.Types.ObjectId;
@@ -10,6 +12,7 @@ export interface MessageDocument extends Document {
   toolCalls?: ToolCall[];
   files?: string[];
   status?: MessageStatus;
+  waitingFor?: HumanInputRequest[];
   createdAt: Date;
 }
 
@@ -52,7 +55,11 @@ const messageSchema = new Schema<MessageDocument>(
     },
     status: {
       type: String,
-      enum: ['completed', 'failed', 'cancelled'],
+      enum: MESSAGE_STATUSES,
+      default: undefined,
+    },
+    waitingFor: {
+      type: Schema.Types.Mixed,
       default: undefined,
     },
   },
@@ -62,5 +69,6 @@ const messageSchema = new Schema<MessageDocument>(
 );
 
 messageSchema.index({ sessionId: 1, createdAt: 1 });
+messageSchema.index({ runId: 1 }, { sparse: true });
 
 export const MessageModel = mongoose.model<MessageDocument>('Message', messageSchema);

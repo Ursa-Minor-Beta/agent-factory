@@ -3,7 +3,7 @@ import { EventEmitter } from 'events';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import type { Agent } from '../../domain/entities/Agent.js';
-import type { Run } from '../../domain/entities/Run.js';
+import type { Run, HumanInputRequest } from '../../domain/entities/Run.js';
 import type { ToolCall } from '../../domain/entities/Message.js';
 import type { ToolCallEvent } from '../nodes/base.js';
 import type { IRunRepository } from '../../domain/interfaces/repositories/IRunRepository.js';
@@ -11,7 +11,7 @@ import type { ProviderConfig } from '../nodes/index.js';
 
 // Re-export for convenience
 export type { ProviderConfig };
-import type { WorkerMessage, WorkerExecutionConfig, SessionContext } from './messages.js';
+import type { WorkerMessage, WorkerExecutionConfig, SessionContext, ResumeConfig } from './messages.js';
 import type { ClientToolDefinition } from '../tools/types.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -37,6 +37,8 @@ export interface StartRunOptions {
   maxParallelNodes?: number;
   /** Tools executed by the client (UI); results are posted back via submitClientToolResult */
   clientTools?: ClientToolDefinition[];
+  /** Continue a waiting run (already claimed as 'running') from its checkpoint */
+  resume?: ResumeConfig;
 }
 
 interface ActiveRun {
@@ -55,10 +57,12 @@ interface ActiveRun {
 }
 
 export interface RunCompletionResult {
-  status: 'completed' | 'failed' | 'cancelled';
+  status: 'completed' | 'failed' | 'cancelled' | 'waiting';
   output?: Record<string, unknown>;
   files?: string[];
   error?: string;
+  // Human nodes the run is paused on (status 'waiting'); the worker has exited
+  waitingFor?: HumanInputRequest[];
   // Top-level tool calls seen before cancellation (the killed worker can't report node outputs)
   toolCalls?: ToolCall[];
 }
@@ -165,6 +169,7 @@ export class RunManager extends EventEmitter {
       sessionContext: options.sessionContext,
       maxParallelNodes: options.maxParallelNodes,
       clientTools: options.clientTools,
+      resume: options.resume,
     };
 
     child.send({ type: 'start', config });
@@ -186,7 +191,7 @@ export class RunManager extends EventEmitter {
   }
 
   /**
-   * Resolve when the run completes, fails, or is cancelled.
+   * Resolve when the run completes, fails, is cancelled, or pauses on human nodes ('waiting').
    * Subscribe before startRun() - events of already finished runs are not replayed.
    */
   waitForCompletion(runId: string): Promise<RunCompletionResult> {
@@ -201,6 +206,7 @@ export class RunManager extends EventEmitter {
         this.removeListener('run-completed', onComplete);
         this.removeListener('run-failed', onFail);
         this.removeListener('run-cancelled', onCancel);
+        this.removeListener('run-waiting', onWaiting);
         this.removeListener('worker-exit', onWorkerExit);
       };
 
@@ -229,6 +235,12 @@ export class RunManager extends EventEmitter {
         }
       };
 
+      const onWaiting = (event: { runId: string; waitingFor: HumanInputRequest[] }) => {
+        if (event.runId === runId) {
+          safeResolve({ status: 'waiting', waitingFor: event.waitingFor });
+        }
+      };
+
       const onToolCall = (event: { runId: string; event: ToolCallEvent }) => {
         if (event.runId === runId && event.event.path.length === 1) {
           const { toolCallId, name, status } = event.event;
@@ -250,6 +262,7 @@ export class RunManager extends EventEmitter {
       this.on('run-completed', onComplete);
       this.on('run-failed', onFail);
       this.on('run-cancelled', onCancel);
+      this.on('run-waiting', onWaiting);
       this.on('worker-exit', onWorkerExit);
     });
   }
@@ -262,23 +275,29 @@ export class RunManager extends EventEmitter {
   async cancelRun(runId: string): Promise<CancelRunResult> {
     const activeRun = this.activeRuns.get(runId);
     if (!activeRun) {
-      // Run not active in this process - try to update DB status
-      const run = await this.runRepo.findById(runId);
-      if (run && run.status === 'running') {
-        const [, cancelChildResult] = await Promise.all([
-          this.runRepo.updateStatus(runId, 'cancelled'),
-          this.runRepo.cancelChildRuns(runId, 'Run was cancelled'),
-        ]);
-        return { cancelled: true, cancelledChildRunIds: cancelChildResult };
+      // No worker: waiting on human nodes, about to (re)start, or orphaned.
+      // Compare-and-set: rejected if the run finished meanwhile; a worker that is about to start
+      // sees the cancelled status on startup and exits without running nodes
+      if (!await this.runRepo.updateStatus(runId, 'cancelled')) {
+        return { cancelled: false, cancelledChildRunIds: [] };
       }
-      return { cancelled: false, cancelledChildRunIds: [] };
+      const cancelledChildRunIds = await this.runRepo.cancelChildRuns(runId, 'Run was cancelled');
+      this.emit('run-cancelled', { runId });
+      return { cancelled: true, cancelledChildRunIds };
     }
 
     const { process: child } = activeRun;
 
-    // Update status to cancelling, then kill immediately
+    // Update status to cancelling, then kill immediately - rejected if the run already finished
     // handleWorkerExit will update to 'cancelled' and cancel children
-    await this.runRepo.updateStatus(runId, 'cancelling');
+    if (!await this.runRepo.updateStatus(runId, 'cancelling')) {
+      // Worker just paused the run on human nodes and is exiting: cancel the waiting run directly.
+      // Its 'waiting' message still arrives - outcome handlers re-read the run and see 'cancelled'
+      if (!await this.runRepo.updateStatus(runId, 'cancelled')) {
+        return { cancelled: false, cancelledChildRunIds: [] };
+      }
+      return { cancelled: true, cancelledChildRunIds: await this.runRepo.cancelChildRuns(runId, 'Run was cancelled') };
+    }
     child.kill('SIGKILL');
 
     // Cancel child runs immediately
@@ -379,6 +398,11 @@ export class RunManager extends EventEmitter {
 
     case 'tool-call':
       this.emit('tool-call', { runId, event: msg.event });
+      break;
+
+    case 'waiting':
+      this.emit('run-waiting', { runId, waitingFor: msg.waitingFor });
+      this.cleanup(runId);
       break;
 
     case 'completed':

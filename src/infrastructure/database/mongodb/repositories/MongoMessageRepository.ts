@@ -14,6 +14,7 @@ export class MongoMessageRepository implements IMessageRepository {
       toolCalls: doc.toolCalls,
       files: doc.files,
       status: doc.status,
+      waitingFor: doc.waitingFor,
       createdAt: doc.createdAt,
     };
   }
@@ -73,8 +74,27 @@ export class MongoMessageRepository implements IMessageRepository {
       toolCalls: data.toolCalls,
       files: data.files,
       status: data.status,
+      waitingFor: data.waitingFor,
     });
     return this.toEntity(doc);
+  }
+
+  async updateWaitingByRunId(
+    runId: string,
+    data: Pick<CreateMessageDTO, 'content' | 'toolCalls' | 'files' | 'status' | 'waitingFor'>
+  ): Promise<Message | null> {
+    const set: Record<string, unknown> = {};
+    const unset: Record<string, 1> = {};
+    for (const key of ['content', 'toolCalls', 'files', 'status', 'waitingFor'] as const) {
+      if (data[key] === undefined) unset[key] = 1;
+      else set[key] = data[key];
+    }
+    const doc = await MessageModel.findOneAndUpdate(
+      { runId: new mongoose.Types.ObjectId(runId), role: 'assistant', status: 'waiting' },
+      { $set: set, $unset: unset },
+      { new: true }
+    );
+    return doc ? this.toEntity(doc) : null;
   }
 
   async createMany(data: CreateMessageDTO[]): Promise<Message[]> {

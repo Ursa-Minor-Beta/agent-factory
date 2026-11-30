@@ -10,6 +10,7 @@ import type { IMemoryStoreRepository } from '../../domain/interfaces/repositorie
 import type { ClientToolDefinition } from '../tools/types.js';
 import type { AgentScheduleService } from '../../services/agent-schedule.service.js';
 import type { WebhookService } from '../../services/webhook.service.js';
+import type { HumanInputResponse } from '../../domain/entities/Run.js';
 
 export interface NodeExecutionResult {
   outputs: Record<string, unknown>;
@@ -117,6 +118,12 @@ export interface ExecutionOptions {
   // Client tools - top-level run only, never passed to sub-agents
   clientTools?: ClientToolDefinition[];
   requestClientTool?: (call: ClientToolCall) => Promise<unknown>; // Resolves with the client's result
+  // Answers to human nodes by request id (set when resuming) - passed down to sub-agent runs
+  humanResponses?: Record<string, HumanInputResponse>;
+  // State this node saved when it paused (RunSuspended.resumeState) - set by the executor for that node only
+  resumeState?: unknown;
+  // Cooperative stop (cancel requested): no new nodes start. The hard stop is killing the worker process
+  shouldStop?: () => boolean;
 }
 
 export abstract class BaseNode {

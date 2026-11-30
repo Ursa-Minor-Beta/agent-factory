@@ -1,16 +1,24 @@
 import type { ExecutionOptions } from '../base.js';
-import { WorkflowExecutor } from '../../executor.js';
+import { WorkflowExecutor, subAgentOptions } from '../../executor.js';
+import { RunSuspended } from '../../suspend.js';
+
+/** RunSuspended state of a paused agent tool call */
+export interface AgentToolResumeState {
+  pausedRunId: string;
+}
 import { resolveRunOutput } from '../../../utils/node-ref.js';
 
 /**
- * Execute a sub-agent as a tool call
+ * Execute a sub-agent as a tool call. With `pausedRunId`, continues that paused sub-agent run instead.
+ * Throws RunSuspended when the sub-agent pauses on human nodes.
  */
 export async function executeSubAgent(
   agentId: string,
   input: Record<string, unknown>,
   options: ExecutionOptions,
   nodeId: string,
-  toolName: string
+  toolName: string,
+  pausedRunId?: string
 ): Promise<unknown> {
   if (!options.agentRepo || !options.runRepo) {
     throw new Error('Tool calling requires agentRepo and runRepo in options');
@@ -42,44 +50,24 @@ export async function executeSubAgent(
   const newCallStack = new Set(callStack);
   newCallStack.add(agentId);
 
-  // Execute the sub-agent (pass all repositories and context)
+  // Execute the sub-agent - or continue its paused run
   const executor = new WorkflowExecutor(options.runRepo, options.fileRepo);
-  const run = await executor.executeInternal(
-    targetAgent,
-    input,
-    options.userId,
-    {
-      providers: options.providers,
-      workflowInput: input,
-      agentRepo: options.agentRepo,
-      runRepo: options.runRepo,
-      messageRepo: options.messageRepo,
-      memorySchemaRepo: options.memorySchemaRepo,
-      memoryStoreRepo: options.memoryStoreRepo,
-      scheduleService: options.scheduleService,
-      webhookService: options.webhookService,
-      fileRepo: options.fileRepo,
-      callStack: newCallStack,
-      userId: options.userId,
-      resolvedSecrets: options.resolvedSecrets,
-      resolvedVariables: options.resolvedVariables,
-      scopeWorkspaceId: options.scopeWorkspaceId,
-      resolveScope: options.resolveScope,
-      sessionId: options.sessionId,
-      messages: options.messages,
-      sessionNotes: options.sessionNotes,
-      onSessionNotesUpdate: options.onSessionNotesUpdate,
-      maxNotesLength: options.maxNotesLength,
-      onSubAgentNodeEvent: options.onSubAgentNodeEvent,
-      subAgentPath: [...(options.subAgentPath ?? []), nodeId, targetAgent.name],
-      onToolCallEvent: options.onToolCallEvent,
-      parentRunId: options.currentRunId,
-      triggeredBy: { triggerType: 'tool_call', nodeId, toolName },
-    }
-  );
+  const subOptions = subAgentOptions(options, {
+    callStack: newCallStack,
+    subAgentPath: [...(options.subAgentPath ?? []), nodeId, targetAgent.name],
+    triggeredBy: { triggerType: 'tool_call', nodeId, toolName },
+  });
+  const run = pausedRunId
+    ? await executor.resumeInternal(pausedRunId, subOptions)
+    : await executor.executeInternal(targetAgent, input, options.userId, subOptions);
 
-  if (run.status === 'failed') {
-    throw new Error(`Sub-agent failed: ${run.error}`);
+  // Human node inside the sub-agent: pause the tool call (and the LLM node) until answered
+  if (run.status === 'waiting') {
+    const state: AgentToolResumeState = { pausedRunId: run.id };
+    throw new RunSuspended(run.waitingFor ?? [], state);
+  }
+  if (run.status === 'failed' || run.status === 'cancelled') {
+    throw new Error(`Sub-agent ${run.status}: ${run.error ?? run.status}`);
   }
 
   return resolveRunOutput(run);

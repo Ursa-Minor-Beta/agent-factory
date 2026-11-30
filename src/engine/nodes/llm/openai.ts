@@ -11,72 +11,9 @@ import {
   DEFAULT_MAX_TOOL_CALLS,
   DEFAULT_TOOL_EXECUTION_MODE,
 } from './constants.js';
-import { applyExtraParams, callWithUnsupportedParamRetry, buildToolErrorSummary, withToolCalls, resolveTools, executeClientTool, executeServerTool } from './utils.js';
+import { applyExtraParams, callWithUnsupportedParamRetry, buildToolErrorSummary, withToolCalls, resolveTools, toToolBatchItem, runToolBatch, type ToolBatchItem, type LlmLoopState } from './utils.js';
+import { RunSuspended } from '../../suspend.js';
 import { config } from '../../../config/index.js';
-
-type ToolCallResult = {
-  toolCallId: string;
-  name: string;
-  input: Record<string, unknown>;
-  result: unknown;
-  isError: boolean;
-};
-
-/**
- * Execute a single OpenAI tool call
- */
-async function executeSingleToolCall(
-  toolCall: OpenAI.Chat.ChatCompletionMessageFunctionToolCall,
-  toolMap: Map<string, ToolDefinition>,
-  options: ExecutionOptions,
-  nodeId: string
-): Promise<ToolCallResult> {
-  const toolName = toolCall.function.name;
-  const toolDef = toolMap.get(toolName);
-
-  let toolArgs: Record<string, unknown>;
-  try {
-    toolArgs = JSON.parse(toolCall.function.arguments || '{}');
-  }
-  catch {
-    // Often caused by output truncated at maxTokens - let the model retry with smaller arguments
-    return {
-      toolCallId: toolCall.id,
-      name: toolName,
-      input: {},
-      result: { error: 'Invalid JSON in tool arguments (possibly truncated). Retry with valid, shorter arguments.' },
-      isError: true,
-    };
-  }
-
-  if (!toolDef) {
-    return {
-      toolCallId: toolCall.id,
-      name: toolName,
-      input: toolArgs,
-      result: { error: `Unknown tool: ${toolName}` },
-      isError: true,
-    };
-  }
-
-  try {
-    const result = toolDef.type === 'client'
-      ? await executeClientTool(toolCall.id, toolName, toolArgs, options)
-      : await executeServerTool(toolCall.id, toolDef, toolArgs, options, nodeId);
-
-    return { toolCallId: toolCall.id, name: toolName, input: toolArgs, result, isError: false };
-  }
-  catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    return {
-      toolCallId: toolCall.id,
-      name: toolName,
-      input: toolArgs,
-      result: { error: errorMessage },
-      isError: true,
-    };
-  }
-}
 
 /**
  * Build initial messages array with system prompt, history, and user message
@@ -175,7 +112,15 @@ export async function callOpenAI(
     baseURL: provider.baseUrl,
   });
 
-  const messages = buildInitialMessages(systemPrompt, conversationHistory, userPrompt);
+  // Resuming after an agent tool paused on human nodes: continue that tool batch
+  const resume = options.resumeState as LlmLoopState<OpenAI.Chat.ChatCompletionMessageParam[], typeof initialUsage> | undefined;
+  const initialUsage = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedTokens: 0,
+    reasoningTokens: 0,
+  };
+  const messages = resume?.conversation ?? buildInitialMessages(systemPrompt, conversationHistory, userPrompt);
 
   // Resolve builtin tools to get their full definitions (with parameters)
   const resolvedTools = resolveTools(data.tools, options.clientTools, nodeId);
@@ -212,99 +157,84 @@ export async function callOpenAI(
   const maxIterations = config.llm.maxToolCalls !== undefined
     ? Math.min(nodeMaxToolCalls, config.llm.maxToolCalls)
     : nodeMaxToolCalls;
-  const totalUsage = {
-    inputTokens: 0,
-    outputTokens: 0,
-    cachedTokens: 0,
-    reasoningTokens: 0,
-  };
-  const executedToolCalls: ExecutedToolCall[] = [];
-  let iterations = 0;
+  const executionMode = data.toolExecutionMode ?? DEFAULT_TOOL_EXECUTION_MODE;
+  const totalUsage = resume?.usage ?? initialUsage;
+  const executedToolCalls: ExecutedToolCall[] = resume?.executedToolCalls ?? [];
+  let iterations = resume?.iterations ?? 0;
+  let batch: ToolBatchItem[] | undefined = resume?.batch;
 
   // Tool loop: call API until no more tool calls or max iterations
   while (true) {
-    // Guard: max iterations exceeded
-    if (iterations >= maxIterations) {
-      throw new NodeExecutionError(
-        `Exceeded maximum tool call iterations (${maxIterations}).\nTools called:\n${buildToolErrorSummary(executedToolCalls)}`,
-        { toolCalls: executedToolCalls }
-      );
-    }
-    iterations++;
-
-    const completion = await makeApiCall(apiParams).catch((error: unknown) => {
-      throw withToolCalls(error, executedToolCalls);
-    });
-    totalUsage.inputTokens += completion.usage?.prompt_tokens ?? 0;
-    totalUsage.outputTokens += completion.usage?.completion_tokens ?? 0;
-    // OpenAI-specific: cached and reasoning tokens
-    const promptDetails = completion.usage?.prompt_tokens_details as { cached_tokens?: number } | undefined;
-    const completionDetails = completion.usage?.completion_tokens_details as { reasoning_tokens?: number } | undefined;
-    // DeepSeek reports cache hits as a top-level field instead of prompt_tokens_details
-    const deepseekUsage = completion.usage as { prompt_cache_hit_tokens?: number } | undefined;
-    totalUsage.cachedTokens += promptDetails?.cached_tokens ?? deepseekUsage?.prompt_cache_hit_tokens ?? 0;
-    totalUsage.reasoningTokens += completionDetails?.reasoning_tokens ?? 0;
-
-    const choice = completion.choices[0];
-    if (!choice) {
-      throw new NodeExecutionError('OpenAI returned no choices', { toolCalls: executedToolCalls });
-    }
-
-    const assistantMessage = choice.message;
-    // Only function tool calls are supported (we never register custom tools)
-    const toolCalls = (assistantMessage.tool_calls ?? []).filter(
-      (tc): tc is OpenAI.Chat.ChatCompletionMessageFunctionToolCall => tc.type === 'function'
-    );
-
-    // Done: no tool calls requested
-    if (toolCalls.length === 0) {
-      // Build usage object, only include optional fields if non-zero
-      const usage: ProviderCallResult['usage'] = {
-        inputTokens: totalUsage.inputTokens,
-        outputTokens: totalUsage.outputTokens,
-      };
-      if (totalUsage.cachedTokens > 0) usage.cachedTokens = totalUsage.cachedTokens;
-      if (totalUsage.reasoningTokens > 0) usage.reasoningTokens = totalUsage.reasoningTokens;
-
-      return {
-        response: assistantMessage.content ?? '',
-        usage,
-        toolCalls: executedToolCalls.length > 0 ? executedToolCalls : undefined,
-      };
-    }
-
-    // Execute tools and continue loop
-    messages.push(assistantMessage);
-    const executionMode = data.toolExecutionMode ?? DEFAULT_TOOL_EXECUTION_MODE;
-
-    if (executionMode === 'sequential') {
-      // Execute tools one by one
-      for (const toolCall of toolCalls) {
-        const callResult = await executeSingleToolCall(toolCall, toolMap, options, nodeId);
-        executedToolCalls.push({ id: toolCall.id, name: callResult.name, input: callResult.input, result: callResult.result });
-        messages.push({
-          role: 'tool',
-          tool_call_id: callResult.toolCallId,
-          content: JSON.stringify(callResult.result),
-        });
+    if (!batch) {
+      // Guard: max iterations exceeded
+      if (iterations >= maxIterations) {
+        throw new NodeExecutionError(
+          `Exceeded maximum tool call iterations (${maxIterations}).\nTools called:\n${buildToolErrorSummary(executedToolCalls)}`,
+          { toolCalls: executedToolCalls }
+        );
       }
-    } 
-    else {
-      // Execute tools in parallel
-      const callResults = await Promise.all(
-        toolCalls.map((toolCall) => executeSingleToolCall(toolCall, toolMap, options, nodeId))
+      iterations++;
+
+      const completion = await makeApiCall(apiParams).catch((error: unknown) => {
+        throw withToolCalls(error, executedToolCalls);
+      });
+      totalUsage.inputTokens += completion.usage?.prompt_tokens ?? 0;
+      totalUsage.outputTokens += completion.usage?.completion_tokens ?? 0;
+      // OpenAI-specific: cached and reasoning tokens
+      const promptDetails = completion.usage?.prompt_tokens_details as { cached_tokens?: number } | undefined;
+      const completionDetails = completion.usage?.completion_tokens_details as { reasoning_tokens?: number } | undefined;
+      // DeepSeek reports cache hits as a top-level field instead of prompt_tokens_details
+      const deepseekUsage = completion.usage as { prompt_cache_hit_tokens?: number } | undefined;
+      totalUsage.cachedTokens += promptDetails?.cached_tokens ?? deepseekUsage?.prompt_cache_hit_tokens ?? 0;
+      totalUsage.reasoningTokens += completionDetails?.reasoning_tokens ?? 0;
+
+      const choice = completion.choices[0];
+      if (!choice) {
+        throw new NodeExecutionError('OpenAI returned no choices', { toolCalls: executedToolCalls });
+      }
+
+      const assistantMessage = choice.message;
+      // Only function tool calls are supported (we never register custom tools)
+      const toolCalls = (assistantMessage.tool_calls ?? []).filter(
+        (tc): tc is OpenAI.Chat.ChatCompletionMessageFunctionToolCall => tc.type === 'function'
       );
 
-      for (let i = 0; i < toolCalls.length; i++) {
-        const toolCall = toolCalls[i]!;
-        const callResult = callResults[i]!;
-        executedToolCalls.push({ id: toolCall.id, name: callResult.name, input: callResult.input, result: callResult.result });
-        messages.push({
-          role: 'tool',
-          tool_call_id: callResult.toolCallId,
-          content: JSON.stringify(callResult.result),
-        });
+      // Done: no tool calls requested
+      if (toolCalls.length === 0) {
+        // Build usage object, only include optional fields if non-zero
+        const usage: ProviderCallResult['usage'] = {
+          inputTokens: totalUsage.inputTokens,
+          outputTokens: totalUsage.outputTokens,
+        };
+        if (totalUsage.cachedTokens > 0) usage.cachedTokens = totalUsage.cachedTokens;
+        if (totalUsage.reasoningTokens > 0) usage.reasoningTokens = totalUsage.reasoningTokens;
+
+        return {
+          response: assistantMessage.content ?? '',
+          usage,
+          toolCalls: executedToolCalls.length > 0 ? executedToolCalls : undefined,
+        };
       }
+
+      messages.push(assistantMessage);
+      batch = toolCalls.map((toolCall) => toToolBatchItem(toolCall.id, toolCall.function.name, toolCall.function.arguments, toolMap));
     }
+
+    // Execute tools; an agent tool waiting on a human pauses the node with the loop state
+    const requests = await runToolBatch(batch, executionMode, toolMap, options, nodeId);
+    if (requests.length > 0) {
+      const state: LlmLoopState<OpenAI.Chat.ChatCompletionMessageParam[], typeof totalUsage> = { conversation: messages, iterations, usage: totalUsage, executedToolCalls, batch };
+      throw new RunSuspended(requests, state);
+    }
+
+    for (const item of batch) {
+      executedToolCalls.push({ id: item.id, name: item.name, input: item.input, result: item.result });
+      messages.push({
+        role: 'tool',
+        tool_call_id: item.id,
+        content: JSON.stringify(item.result),
+      });
+    }
+    batch = undefined;
   }
 }

@@ -1,7 +1,8 @@
 import mongoose from 'mongoose';
 import { RunModel, RunDocument } from '../models/RunModel.js';
 import type { IRunRepository, RunQueryOptions, RunQueryResult, RunSummaryQueryResult, RunWithChildrenQueryOptions } from '../../../../domain/interfaces/repositories/IRunRepository.js';
-import type { Run, RunSummary, CreateRunDTO, RunStatus, NodeState } from '../../../../domain/entities/Run.js';
+import type { Run, RunSummary, CreateRunDTO, RunStatus, NodeState, HumanInputRequest } from '../../../../domain/entities/Run.js';
+import { RUN_STATUS_TRANSITIONS, isFinishedRunStatus } from '../../../../domain/entities/Run.js';
 import type { LLMProvider, RunUsage, TokenUsage } from '../../../../engine/nodes/llm/types.js';
 
 export class MongoRunRepository implements IRunRepository {
@@ -40,6 +41,7 @@ export class MongoRunRepository implements IRunRepository {
       triggeredBy: doc.triggeredBy,
       childRunIds: doc.childRunIds?.map((childId) => childId.toString()),
       usage: doc.usage,
+      waitingFor: doc.waitingFor,
     };
 
     if (childDocs && childDocs.length > 0) {
@@ -63,6 +65,7 @@ export class MongoRunRepository implements IRunRepository {
       parentRunId: doc.parentRunId?.toString(),
       triggeredBy: doc.triggeredBy,
       usage: doc.usage,
+      waitingFor: doc.waitingFor,
     };
 
     if (doc.childRunIds && doc.childRunIds.length > 0) {
@@ -83,7 +86,8 @@ export class MongoRunRepository implements IRunRepository {
       },
     },
     { $addFields: { agentName: { $arrayElemAt: ['$agent.name', 0] } } },
-    { $project: { agent: 0 } },
+    // Checkpoints can be large and are only read when resuming
+    { $project: { agent: 0, checkpoint: 0 } },
   ];
 
   async findById(id: string): Promise<Run | null> {
@@ -223,11 +227,31 @@ export class MongoRunRepository implements IRunRepository {
     if (error !== undefined) {
       update['error'] = error;
     }
-    if (status === 'completed' || status === 'failed' || status === 'cancelled') {
+    const finished = isFinishedRunStatus(status);
+    if (finished) {
       update['completedAt'] = new Date();
     }
 
-    const doc = await RunModel.findByIdAndUpdate(id, { $set: update }, { new: true });
+    // Finished: drop checkpoint + requests; resumed (waiting -> running): drop the answered requests
+    const unset = finished ? MongoRunRepository.SUSPENSION_FIELDS : status === 'running' ? { waitingFor: 1 } : undefined;
+    return this.transition(id, status, unset ? { $set: update, $unset: unset } : { $set: update });
+  }
+
+  /**
+   * Compare-and-set status change: applied only if the current status may move to `to`
+   * (RUN_STATUS_TRANSITIONS). Returns null if the run is missing or the transition is not allowed.
+   */
+  private async transition(
+    id: string,
+    to: RunStatus,
+    update: mongoose.UpdateQuery<RunDocument>,
+    extraFilter: Record<string, unknown> = {}
+  ): Promise<Run | null> {
+    const doc = await RunModel.findOneAndUpdate(
+      { _id: id, status: { $in: RUN_STATUS_TRANSITIONS[to] }, ...extraFilter },
+      update,
+      { new: true }
+    );
     return doc ? this.toEntity(doc) : null;
   }
 
@@ -263,27 +287,40 @@ export class MongoRunRepository implements IRunRepository {
     if (files && files.length > 0) {
       update.files = files;
     }
-    const doc = await RunModel.findByIdAndUpdate(
-      id,
-      { $set: update },
-      { new: true }
-    );
-    return doc ? this.toEntity(doc) : null;
+    return this.transition(id, 'completed', { $set: update, $unset: MongoRunRepository.SUSPENSION_FIELDS });
   }
 
   async fail(id: string, error: string): Promise<Run | null> {
-    const doc = await RunModel.findByIdAndUpdate(
-      id,
-      {
-        $set: {
-          status: 'failed',
-          error,
-          completedAt: new Date(),
-        },
+    return this.transition(id, 'failed', {
+      $set: {
+        status: 'failed',
+        error,
+        completedAt: new Date(),
       },
-      { new: true }
+      $unset: MongoRunRepository.SUSPENSION_FIELDS,
+    });
+  }
+
+  // Cleared once a run finishes
+  private static readonly SUSPENSION_FIELDS = { waitingFor: 1, checkpoint: 1 } as const;
+
+  async suspend(id: string, waitingFor: HumanInputRequest[], checkpoint: string): Promise<Run | null> {
+    return this.transition(id, 'waiting', { $set: { status: 'waiting', waitingFor, checkpoint } });
+  }
+
+  async getCheckpoint(id: string): Promise<string | null> {
+    const doc = await RunModel.findById(id).select('+checkpoint').lean();
+    return doc?.checkpoint ?? null;
+  }
+
+  async claimWaiting(id: string, requestId: string): Promise<boolean> {
+    const run = await this.transition(
+      id,
+      'running',
+      { $set: { status: 'running' }, $unset: { waitingFor: 1 } },
+      { status: 'waiting', 'waitingFor.id': requestId }
     );
-    return doc ? this.toEntity(doc) : null;
+    return run !== null;
   }
 
   async cancel(id: string): Promise<Run | null> {
@@ -387,6 +424,7 @@ export class MongoRunRepository implements IRunRepository {
     triggeredBy: 1,
     childRunIds: 1,
     usage: 1,
+    waitingFor: 1,
   };
 
   async findAllSummary(options?: RunQueryOptions): Promise<RunSummaryQueryResult> {
@@ -598,7 +636,7 @@ export class MongoRunRepository implements IRunRepository {
       },
       { $unwind: '$descendants' },
       { $replaceRoot: { newRoot: '$descendants' } },
-      { $match: { status: { $in: ['running', 'cancelling', 'pending'] } } },
+      { $match: { status: { $in: RUN_STATUS_TRANSITIONS.cancelled } } },
       { $project: { _id: 1 } },
     ]);
 
@@ -615,9 +653,10 @@ export class MongoRunRepository implements IRunRepository {
       updateData.error = error;
     }
 
+    // Same compare-and-set as single runs - a child finishing meanwhile keeps its status
     await RunModel.updateMany(
-      { _id: { $in: childIds } },
-      { $set: updateData }
+      { _id: { $in: childIds }, status: { $in: RUN_STATUS_TRANSITIONS.cancelled } },
+      { $set: updateData, $unset: MongoRunRepository.SUSPENSION_FIELDS }
     );
 
     return childIds.map((id: mongoose.Types.ObjectId) => id.toString());

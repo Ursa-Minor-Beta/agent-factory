@@ -17,6 +17,7 @@ import { MongoGitHubSyncRepository } from '../infrastructure/database/mongodb/re
 import { MongoAgentScheduleRepository } from '../infrastructure/database/mongodb/repositories/MongoAgentScheduleRepository.js';
 import { MongoWebhookRepository } from '../infrastructure/database/mongodb/repositories/MongoWebhookRepository.js';
 import { RunManager } from '../engine/worker/index.js';
+import { RunEventsService, createRunOutcomeResolver } from '../services/run-events.service.js';
 import { SessionService } from '../services/session.service.js';
 import { ScheduleRunner } from '../services/schedule-runner.service.js';
 import { config } from './index.js';
@@ -60,6 +61,7 @@ export interface Container {
   agentScheduleRepository: IAgentScheduleRepository;
   webhookRepository: IWebhookRepository;
   runManager: RunManager;
+  runEvents: RunEventsService;
   scheduleRunner: ScheduleRunner;
 }
 
@@ -91,21 +93,24 @@ const userSecretRepository = new MongoUserSecretRepository();
 const userVariableRepository = new MongoUserVariableRepository();
 const agentScheduleRepository = new MongoAgentScheduleRepository();
 
+// Single SessionService for background work (schedules, central run outcome handling)
+const sessionService = new SessionService(
+  sessionRepository,
+  messageRepository,
+  agentRepository,
+  runRepository,
+  runManager,
+  providerConfigRepository,
+  userSecretRepository,
+  userVariableRepository
+);
+
 // Background executor for agent schedules (started in index.ts after the server listens)
 const scheduleRunner = new ScheduleRunner(
   agentScheduleRepository,
   agentRepository,
   sessionRepository,
-  new SessionService(
-    sessionRepository,
-    messageRepository,
-    agentRepository,
-    runRepository,
-    runManager,
-    providerConfigRepository,
-    userSecretRepository,
-    userVariableRepository
-  ),
+  sessionService,
   {
     pollIntervalMs: config.scheduler.pollIntervalMs,
     maxConcurrentRuns: config.scheduler.maxConcurrentRuns,
@@ -132,5 +137,6 @@ export const container: Container = {
   agentScheduleRepository,
   webhookRepository: new MongoWebhookRepository(),
   runManager,
+  runEvents: new RunEventsService(runManager, createRunOutcomeResolver(runRepository, sessionService)),
   scheduleRunner,
 };
