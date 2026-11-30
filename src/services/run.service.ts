@@ -133,22 +133,22 @@ export class RunService {
   }
 
   /**
-   * Answer a human node of a waiting run and resume the run from its checkpoint in a new worker.
+   * Answer a human input request (run.waitingFor[].id, also of nested sub-agent runs) of a waiting top-level run and resume the run from its checkpoint in a new worker.
    * Returns the run as 'running'; its outcome is handled centrally (RunEventsService resolver).
    */
   async respondToHumanInput(
     userId: string,
     runId: string,
-    nodeId: string,
+    requestId: string,
     answer: HumanInputAnswer
   ): Promise<Run> {
     const run = await this.getById(userId, runId);
     if (run.status !== 'waiting') {
       throw new ConflictError(`Run is ${run.status}, not waiting for input`);
     }
-    const request = run.waitingFor?.find((r) => r.nodeId === nodeId);
+    const request = run.waitingFor?.find((r) => r.id === requestId);
     if (!request) {
-      throw new ConflictError(`Run is not waiting for input on node "${nodeId}"`);
+      throw new ConflictError(`Run is not waiting for input request "${requestId}"`);
     }
     if (request.choices && (answer.choice === undefined || !request.choices.includes(answer.choice))) {
       throw new ValidationError(`choice must be one of: ${request.choices.join(', ')}`);
@@ -163,9 +163,9 @@ export class RunService {
 
     // Compare-and-set waiting -> running: of concurrent answers and cancels only one wins.
     // A cancel landing between the claim and the worker start is caught by the worker's startup check
-    if (!await this.runRepo.claimWaiting(runId, nodeId)) {
+    if (!await this.runRepo.claimWaiting(runId, requestId)) {
       const current = await this.runRepo.findById(runId);
-      throw new ConflictError(`Run is ${current?.status ?? 'unknown'}, not waiting for input on node "${nodeId}"`);
+      throw new ConflictError(`Run is ${current?.status ?? 'unknown'}, not waiting for input request "${requestId}"`);
     }
 
     const response: HumanInputResponse = {
@@ -183,7 +183,8 @@ export class RunService {
         ...scope,
         sessionContext: checkpoint.sessionContext,
         maxParallelNodes: checkpoint.maxParallelNodes,
-        resume: { checkpoint, humanResponses: { [nodeId]: response } },
+        // Passed down to sub-agent runs - a nested human node finds its answer by request id
+        resume: { checkpoint, humanResponses: { [requestId]: response } },
       });
     }
     catch (error) {

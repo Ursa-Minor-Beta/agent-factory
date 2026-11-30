@@ -32,9 +32,18 @@ export const RUN_STATUS_TRANSITIONS: Record<RunStatus, readonly RunStatus[]> = {
 export const isFinishedRunStatus = (status: RunStatus): boolean =>
   status === 'completed' || status === 'failed' || status === 'cancelled';
 
-/** A human node waiting for an answer (run status 'waiting') */
+/**
+ * A human node waiting for an answer (run status 'waiting'). Requests of human nodes inside
+ * sub-agents are listed on every run up to the top-level run; answer them there by `id`.
+ */
 export interface HumanInputRequest {
+  /** Answer by this id: POST /api/runs/:topLevelRunId/human-input/:id */
+  id: string;
+  /** Run that contains the human node (a sub-agent run for nested requests) */
+  runId: string;
   nodeId: string;
+  /** [callerNodeId, agentName, ..., nodeId] from the top-level agent - just [nodeId] at top level */
+  path: string[];
   prompt: string;
   /** Allowed answers - when set, the response must pick one of them */
   choices?: string[];

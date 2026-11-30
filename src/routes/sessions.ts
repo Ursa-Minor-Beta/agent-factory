@@ -68,11 +68,14 @@ const messageSchema = {
     waitingFor: {
       type: 'array',
       nullable: true,
-      description: 'Human nodes the run waits on (status "waiting") - answer via POST /api/runs/:runId/human-input/:nodeId',
+      description: 'Human nodes the run waits on (status "waiting") - answer via POST /api/runs/:runId/human-input/:requestId (requestId = waiting[].id)',
       items: {
         type: 'object',
         properties: {
+          id: { type: 'string' },
+          runId: { type: 'string' },
           nodeId: { type: 'string' },
+          path: { type: 'array', items: { type: 'string' } },
           prompt: { type: 'string' },
           choices: { type: 'array', items: { type: 'string' } },
           requestedAt: { type: 'string', format: 'date-time' },

@@ -4,7 +4,7 @@
  */
 import mongoose from 'mongoose';
 import type { ParentMessage, WorkerMessage, WorkerExecutionConfig } from './messages.js';
-import { WorkerExecutor, type WorkerExecutorOptions } from './worker-executor.js';
+import { WorkflowExecutor, type WorkflowRunOptions } from '../executor.js';
 import type { ClientToolCall } from '../nodes/base.js';
 import { config as appConfig } from '../../config/index.js';
 import { MongoRunRepository } from '../../infrastructure/database/mongodb/repositories/MongoRunRepository.js';
@@ -24,7 +24,6 @@ import { WebhookService } from '../../services/webhook.service.js';
 import { UserVariableService } from '../../services/user-variable.service.js';
 
 let shouldStop = false;
-let currentExecutor: WorkerExecutor | null = null;
 
 /** Client tool calls waiting for a result from the parent (UI), keyed by toolCallId */
 const pendingClientToolCalls = new Map<string, { resolve: (result: unknown) => void; timer: NodeJS.Timeout }>();
@@ -103,58 +102,62 @@ async function executeRun(config: WorkerExecutionConfig): Promise<void> {
       new MongoUserVariableRepository()
     );
 
-    // Create executor with callbacks
-    currentExecutor = new WorkerExecutor(runRepo, fileRepo, agentRepo, messageRepo, memorySchemaRepo, memoryStoreRepo, {
-      shouldStop: () => shouldStop,
-      onNodeStarted: (nodeId, nodeType) => sendMessage({ type: 'node-started', nodeId, nodeType }),
-      onNodeCompleted: (nodeId, nodeType, state) => sendMessage({ type: 'node-completed', nodeId, nodeType, state }),
-      onNodeFailed: (nodeId, nodeType, error) => sendMessage({ type: 'node-failed', nodeId, nodeType, error }),
-      onNodeSkipped: (nodeId, nodeType) => sendMessage({ type: 'node-skipped', nodeId, nodeType }),
-      onSubAgentNodeEvent: (event) => sendMessage({ type: 'subagent-node', event }),
-      onToolCallEvent: (event) => sendMessage({ type: 'tool-call', event }),
-    }, { scheduleService, webhookService });
-
+    const executor = new WorkflowExecutor(runRepo, fileRepo);
     sendMessage({ type: 'started' });
 
-    // Track current notes for append operations
-    let currentNotes = config.sessionContext?.notes ?? '';
-
-    // Build session context if provided
-    const sessionContext = config.sessionContext
-      ? {
-        sessionId: config.sessionContext.sessionId,
-        messages: config.sessionContext.messages,
-        notes: config.sessionContext.notes,
-        maxNotesLength: config.sessionContext.maxNotesLength,
-        onNotesUpdate: async (notes: string) => {
-          // Update local cache for append operations
-          currentNotes = notes;
-          // Persist to database (skip for incognito sessions)
-          if (!config.sessionContext!.sessionId.startsWith('incognito_')) {
-            await sessionRepo.update(config.sessionContext!.sessionId, { notes });
-          }
-        },
-      }
-      : undefined;
-
-    // Execute workflow (or continue it from the checkpoint of a waiting run)
-    const executorOptions: WorkerExecutorOptions = {
+    const { sessionContext } = config;
+    const options: WorkflowRunOptions = {
       providers: config.providers,
+      agentRepo,
+      runRepo,
+      messageRepo,
+      memorySchemaRepo,
+      memoryStoreRepo,
+      scheduleService,
+      webhookService,
+      fileRepo,
+      userId: config.userId,
       resolvedSecrets: config.resolvedSecrets,
       resolvedVariables: config.resolvedVariables,
-      // Sub-agents in another workspace get that workspace's secrets/variables (workspace-scoped takes precedence)
+      // The services resolved secrets/variables for the agent's workspace (workspace-scoped takes precedence)
+      scopeWorkspaceId: config.agent.workspaceId,
+      // Sub-agents in another workspace get that workspace's secrets/variables
       resolveScope: async (userId, workspaceId) => ({
         secrets: await userSecretService.buildSecretsMap(userId, workspaceId),
         variables: await userVariableService.buildVariablesMap(userId, workspaceId),
       }),
-      sessionContext,
+      sessionId: sessionContext?.sessionId,
+      messages: sessionContext?.messages,
+      sessionNotes: sessionContext?.notes,
+      maxNotesLength: sessionContext?.maxNotesLength,
+      onSessionNotesUpdate: sessionContext
+        ? async (notes) => {
+          // Persist to database (skip for incognito sessions)
+          if (!sessionContext.sessionId.startsWith('incognito_')) {
+            await sessionRepo.update(sessionContext.sessionId, { notes });
+          }
+        }
+        : undefined,
+      onSubAgentNodeEvent: (event) => sendMessage({ type: 'subagent-node', event }),
+      onToolCallEvent: (event) => sendMessage({ type: 'tool-call', event }),
+      callbacks: {
+        onNodeStarted: (nodeId, nodeType) => sendMessage({ type: 'node-started', nodeId, nodeType }),
+        onNodeCompleted: (nodeId, nodeType, state) => sendMessage({ type: 'node-completed', nodeId, nodeType, state }),
+        onNodeFailed: (nodeId, nodeType, error) => sendMessage({ type: 'node-failed', nodeId, nodeType, error }),
+        onNodeSkipped: (nodeId, nodeType) => sendMessage({ type: 'node-skipped', nodeId, nodeType }),
+      },
+      // Cooperative stop for the whole run, sub-agents included (the parent also kills the process)
+      shouldStop: () => shouldStop,
       maxParallelNodes: config.maxParallelNodes,
       clientTools: config.clientTools,
       requestClientTool: config.clientTools?.length ? requestClientTool : undefined,
+      humanResponses: config.resume?.humanResponses,
     };
+
+    // Execute workflow (or continue it from the checkpoint of a waiting run)
     const result = config.resume
-      ? await currentExecutor.resume(config.runId, config.resume, executorOptions)
-      : await currentExecutor.execute(config.runId, config.agent, config.input, config.userId, executorOptions);
+      ? await executor.resume(config.runId, config.resume.checkpoint, options)
+      : await executor.run(config.runId, config.agent, config.input, config.userId, options);
 
     if (shouldStop || result.status === 'cancelled') {
       sendMessage({ type: 'cancelled' });
@@ -190,9 +193,6 @@ process.on('message', (msg: ParentMessage) => {
 
   case 'cancel':
     shouldStop = true;
-    if (currentExecutor) {
-      currentExecutor.requestStop();
-    }
     break;
 
   case 'client-tool-result':
@@ -206,16 +206,10 @@ process.on('message', (msg: ParentMessage) => {
  */
 process.on('SIGTERM', () => {
   shouldStop = true;
-  if (currentExecutor) {
-    currentExecutor.requestStop();
-  }
 });
 
 process.on('SIGINT', () => {
   shouldStop = true;
-  if (currentExecutor) {
-    currentExecutor.requestStop();
-  }
 });
 
 /**

@@ -73,10 +73,10 @@ export interface IRunRepository {
   /** Serialized checkpoint of a waiting run (not returned by find* methods) */
   getCheckpoint(id: string): Promise<string | null>;
   /**
-   * Atomically move a waiting run to 'running' if `nodeId` is one of its pending human nodes.
+   * Atomically move a waiting run to 'running' if `requestId` is one of its pending requests (waitingFor[].id).
    * Returns false if the run is not waiting on it (already answered, cancelled, unknown node).
    */
-  claimWaiting(id: string, nodeId: string): Promise<boolean>;
+  claimWaiting(id: string, requestId: string): Promise<boolean>;
   /**
    * Cancel a running execution.
    * Sets status to 'cancelling' if running, or 'cancelled' if pending.

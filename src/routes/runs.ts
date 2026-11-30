@@ -80,7 +80,10 @@ const waitingForSchema = {
   items: {
     type: 'object',
     properties: {
+      id: { type: 'string', description: 'Answer with POST /api/runs/:id/human-input/:requestId' },
+      runId: { type: 'string', description: 'Run containing the human node (a sub-agent run for nested requests)' },
       nodeId: { type: 'string' },
+      path: { type: 'array', items: { type: 'string' }, description: '[callerNodeId, agentName, ..., nodeId] from the top-level agent' },
       prompt: { type: 'string' },
       choices: { type: 'array', items: { type: 'string' } },
       requestedAt: { type: 'string', format: 'date-time' },
@@ -247,17 +250,17 @@ export async function runRoutes(app: FastifyInstance) {
   });
 
   // Answer a human node of a waiting run - resumes the run from its checkpoint
-  app.post('/api/runs/:id/human-input/:nodeId', {
+  app.post('/api/runs/:id/human-input/:requestId', {
     schema: {
       tags: ['runs'],
-      summary: 'Answer a human node',
-      description: 'Answer a human node of a run with status "waiting" (see run.waitingFor). The run resumes in the background; poll GET /api/runs/:id for the result. If other human nodes are still unanswered the run pauses again.',
+      summary: 'Answer a human input request',
+      description: 'Answer a request of a top-level run with status "waiting" (run.waitingFor - also lists human nodes inside sub-agents). The run resumes in the background; follow it via GET /api/runs/:id/events. If other requests are still unanswered the run pauses again.',
       security: [{ bearerAuth: [] }, { apiKey: [] }],
       params: {
         type: 'object',
         properties: {
           id: { type: 'string', description: 'Run ID' },
-          nodeId: { type: 'string', description: 'Human node ID from run.waitingFor' },
+          requestId: { type: 'string', description: 'Request id from run.waitingFor[].id' },
         },
       },
       body: {
@@ -285,11 +288,11 @@ export async function runRoutes(app: FastifyInstance) {
     preHandler: requireAuth,
   }, async (request, reply) => {
     const { userId } = request.user as { userId: string };
-    const { id: runId, nodeId } = request.params as { id: string; nodeId: string };
+    const { id: runId, requestId } = request.params as { id: string; requestId: string };
     const answer = (request.body ?? {}) as HumanInputAnswer;
 
     // The outcome (event stream, chat message) is handled centrally - see createRunOutcomeResolver
-    const run = await runService.respondToHumanInput(userId, runId, nodeId, answer);
+    const run = await runService.respondToHumanInput(userId, runId, requestId, answer);
 
     return reply.status(202).send({ success: true, data: run });
   });

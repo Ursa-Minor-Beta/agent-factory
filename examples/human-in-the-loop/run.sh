@@ -32,15 +32,18 @@ echo "== Run while waiting"
 curl -sf "${auth[@]}" "$BASE_URL/api/runs/$RUN_ID" \
   | jq '.data | {status, waitingFor, nodes: (.nodeStates | map_values(.status))}'
 
+REQ_ID=$(curl -sf "${auth[@]}" "$BASE_URL/api/runs/$RUN_ID" | jq -r '.data.waitingFor[0].id')
+echo "requestId=$REQ_ID"
+
 echo "== Invalid choice (expect 400)"
-curl -s "${auth[@]}" -X POST "$BASE_URL/api/runs/$RUN_ID/human-input/approve" -d '{"choice": "maybe"}' | jq -c '.error'
+curl -s "${auth[@]}" -X POST "$BASE_URL/api/runs/$RUN_ID/human-input/$REQ_ID" -d '{"choice": "maybe"}' | jq -c '.error'
 
 echo "== Answer: $CHOICE"
-curl -sf "${auth[@]}" -X POST "$BASE_URL/api/runs/$RUN_ID/human-input/approve" \
+curl -sf "${auth[@]}" -X POST "$BASE_URL/api/runs/$RUN_ID/human-input/$REQ_ID" \
   -d "{\"choice\": \"$CHOICE\", \"data\": {\"note\": \"checked by script\"}}" | jq -c '.data.status'
 
 echo "== Second answer (expect 409)"
-curl -s "${auth[@]}" -X POST "$BASE_URL/api/runs/$RUN_ID/human-input/approve" -d "{\"choice\": \"$CHOICE\"}" | jq -c '.error'
+curl -s "${auth[@]}" -X POST "$BASE_URL/api/runs/$RUN_ID/human-input/$REQ_ID" -d "{\"choice\": \"$CHOICE\"}" | jq -c '.error'
 
 echo "== Wait for completion"
 for _ in $(seq 1 30); do

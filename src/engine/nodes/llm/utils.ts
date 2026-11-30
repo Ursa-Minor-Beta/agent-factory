@@ -3,7 +3,9 @@ import type { ToolDefinition, ClientToolDefinition } from '../../tools/index.js'
 import type { ExecutionOptions } from '../base.js';
 import { getBuiltinTool } from '../../tools/index.js';
 import { executeBuiltinTool } from './builtin-tools/index.js';
-import { executeSubAgent } from './sub-agent.js';
+import { executeSubAgent, type AgentToolResumeState } from './sub-agent.js';
+import type { HumanInputRequest } from '../../../domain/entities/Run.js';
+import { RunSuspended } from '../../suspend.js';
 import { TOOL_RESULT_TRUNCATE_LENGTH } from './constants.js';
 import { NodeExecutionError } from '../../../utils/errors.js';
 
@@ -59,7 +61,8 @@ export async function executeServerTool(
   toolDef: ToolDefinition,
   args: Record<string, unknown>,
   options: ExecutionOptions,
-  nodeId: string
+  nodeId: string,
+  pausedRunId?: string
 ): Promise<unknown> {
   const base = {
     toolCallId,
@@ -74,7 +77,7 @@ export async function executeServerTool(
   try {
     const result = toolDef.type === 'builtin'
       ? await executeBuiltinTool(toolDef.name, args, options)
-      : await executeSubAgent(toolDef.agentId!, args, options, nodeId, toolDef.name);
+      : await executeSubAgent(toolDef.agentId!, args, options, nodeId, toolDef.name, pausedRunId);
 
     const resultError = typeof result === 'object' && result !== null && 'error' in result
       ? String((result as { error: unknown }).error)
@@ -88,6 +91,10 @@ export async function executeServerTool(
     return result;
   }
   catch (error) {
+    // Paused on human nodes - not finished, no completed/failed event
+    if (error instanceof RunSuspended) {
+      throw error;
+    }
     options.onToolCallEvent?.({
       ...base,
       status: 'failed',
@@ -96,6 +103,104 @@ export async function executeServerTool(
     });
     throw error;
   }
+}
+
+/**
+ * A tool call of the current LLM turn. Kept in the LLM node's resume state while a call is paused
+ * (its agent tool's sub-agent waits on a human node).
+ */
+export interface ToolBatchItem {
+  id: string;
+  name: string;
+  input: Record<string, unknown>;
+  done: boolean;
+  result?: unknown;
+  /** Paused sub-agent run of this call - continued on resume */
+  pausedRunId?: string;
+}
+
+/**
+ * State of an LLM tool loop paused on agent tools (RunSuspended.resumeState of an LLM node).
+ * `conversation` is the provider-native message list, ending with the assistant turn that
+ * requested `batch`.
+ */
+export interface LlmLoopState<TConversation, TUsage> {
+  conversation: TConversation;
+  iterations: number;
+  usage: TUsage;
+  executedToolCalls: ExecutedToolCall[];
+  batch: ToolBatchItem[];
+}
+
+/**
+ * Tool call from the model -> batch item. Unparsable arguments and unknown tools get an error
+ * result right away (often truncated output at maxTokens - the model retries with smaller arguments).
+ */
+export function toToolBatchItem(
+  id: string,
+  name: string,
+  args: string | Record<string, unknown> | undefined,
+  toolMap: Map<string, ToolDefinition>
+): ToolBatchItem {
+  let input: Record<string, unknown> = {};
+  try {
+    input = typeof args === 'string' ? JSON.parse(args || '{}') : (args ?? {});
+  }
+  catch {
+    return { id, name, input, done: true, result: { error: 'Invalid JSON in tool arguments (possibly truncated). Retry with valid, shorter arguments.' } };
+  }
+  if (!toolMap.has(name)) {
+    return { id, name, input, done: true, result: { error: `Unknown tool: ${name}` } };
+  }
+  return { id, name, input, done: false };
+}
+
+/**
+ * Run the not yet finished tool calls of one LLM turn, sequentially or in parallel.
+ * A call whose agent tool pauses on human nodes is kept with its paused run; sequential mode stops
+ * at the first pause (later calls run after resume). Other errors become { error } results.
+ * Returns the human input requests of paused calls - empty when every call is done.
+ */
+export async function runToolBatch(
+  batch: ToolBatchItem[],
+  mode: 'sequential' | 'parallel',
+  toolMap: Map<string, ToolDefinition>,
+  options: ExecutionOptions,
+  nodeId: string
+): Promise<HumanInputRequest[]> {
+  const requests: HumanInputRequest[] = [];
+
+  // Returns false if the call paused
+  const runItem = async (item: ToolBatchItem): Promise<boolean> => {
+    const toolDef = toolMap.get(item.name)!;
+    try {
+      item.result = toolDef.type === 'client'
+        ? await executeClientTool(item.id, item.name, item.input, options)
+        : await executeServerTool(item.id, toolDef, item.input, options, nodeId, item.pausedRunId);
+    }
+    catch (error) {
+      if (error instanceof RunSuspended) {
+        item.pausedRunId = (error.resumeState as AgentToolResumeState).pausedRunId;
+        requests.push(...error.requests);
+        return false;
+      }
+      item.result = { error: error instanceof Error ? error.message : String(error) };
+    }
+    item.done = true;
+    item.pausedRunId = undefined;
+    return true;
+  };
+
+  const pending = batch.filter((item) => !item.done);
+  if (mode === 'sequential') {
+    for (const item of pending) {
+      if (!await runItem(item)) break;
+    }
+  }
+  else {
+    await Promise.all(pending.map(runItem));
+  }
+  return requests;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

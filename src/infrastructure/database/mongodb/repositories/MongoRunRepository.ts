@@ -232,7 +232,9 @@ export class MongoRunRepository implements IRunRepository {
       update['completedAt'] = new Date();
     }
 
-    return this.transition(id, status, finished ? { $set: update, $unset: MongoRunRepository.SUSPENSION_FIELDS } : { $set: update });
+    // Finished: drop checkpoint + requests; resumed (waiting -> running): drop the answered requests
+    const unset = finished ? MongoRunRepository.SUSPENSION_FIELDS : status === 'running' ? { waitingFor: 1 } : undefined;
+    return this.transition(id, status, unset ? { $set: update, $unset: unset } : { $set: update });
   }
 
   /**
@@ -311,12 +313,12 @@ export class MongoRunRepository implements IRunRepository {
     return doc?.checkpoint ?? null;
   }
 
-  async claimWaiting(id: string, nodeId: string): Promise<boolean> {
+  async claimWaiting(id: string, requestId: string): Promise<boolean> {
     const run = await this.transition(
       id,
       'running',
       { $set: { status: 'running' }, $unset: { waitingFor: 1 } },
-      { status: 'waiting', 'waitingFor.nodeId': nodeId }
+      { status: 'waiting', 'waitingFor.id': requestId }
     );
     return run !== null;
   }
@@ -634,7 +636,7 @@ export class MongoRunRepository implements IRunRepository {
       },
       { $unwind: '$descendants' },
       { $replaceRoot: { newRoot: '$descendants' } },
-      { $match: { status: { $in: ['running', 'cancelling', 'pending'] } } },
+      { $match: { status: { $in: RUN_STATUS_TRANSITIONS.cancelled } } },
       { $project: { _id: 1 } },
     ]);
 
@@ -651,9 +653,10 @@ export class MongoRunRepository implements IRunRepository {
       updateData.error = error;
     }
 
+    // Same compare-and-set as single runs - a child finishing meanwhile keeps its status
     await RunModel.updateMany(
-      { _id: { $in: childIds } },
-      { $set: updateData }
+      { _id: { $in: childIds }, status: { $in: RUN_STATUS_TRANSITIONS.cancelled } },
+      { $set: updateData, $unset: MongoRunRepository.SUSPENSION_FIELDS }
     );
 
     return childIds.map((id: mongoose.Types.ObjectId) => id.toString());

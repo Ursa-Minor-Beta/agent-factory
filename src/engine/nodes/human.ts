@@ -2,6 +2,7 @@ import type { WorkflowNode } from '../../domain/entities/Agent.js';
 import type { ExecutionContext } from '../context.js';
 import { BaseNode, type NodeExecutionResult, type ExecutionOptions } from './base.js';
 import { interpolateAll } from './interpolate.js';
+import { RunSuspended, humanRequestId } from '../suspend.js';
 
 /**
  * Human node - Pauses the run until a person answers (human in the loop)
@@ -15,27 +16,15 @@ import { interpolateAll } from './interpolate.js';
  *   - data: Free-form JSON sent with the answer
  *   - respondedBy / respondedAt
  *
- * Without an answer the node throws HumanInputRequired: the executor checkpoints the run
- * (status 'waiting') and the worker exits. POST /api/runs/:id/human-input/:nodeId resumes it
- * in a new worker, which re-runs this node with the answer in options.humanResponses.
+ * Without an answer the node throws RunSuspended with its request: the executor checkpoints the run
+ * (status 'waiting'); inside a sub-agent the pause propagates up to the top-level run.
+ * POST /api/runs/:topLevelRunId/human-input/:requestId resumes the run, and this node runs again
+ * with the answer in options.humanResponses.
  */
 
 interface HumanNodeData {
   prompt?: string;
   choices?: string[];
-}
-
-/** Thrown when a human node has no answer yet - the run is paused, not failed */
-export class HumanInputRequired extends Error {
-  constructor(
-    readonly nodeId: string,
-    readonly prompt: string,
-    readonly choices?: string[]
-  ) {
-    // Shown as the node error where the run can't be paused (sub-agents)
-    super(`Human node "${nodeId}" can only pause a top-level run, not a sub-agent run`);
-    this.name = 'HumanInputRequired';
-  }
 }
 
 export class HumanNode extends BaseNode {
@@ -46,12 +35,23 @@ export class HumanNode extends BaseNode {
     context: ExecutionContext,
     options: ExecutionOptions
   ): Promise<NodeExecutionResult> {
+    if (!options.currentRunId) {
+      throw new Error('Human node requires a run');
+    }
     const data = node.data as HumanNodeData;
-    const response = options.humanResponses?.[node.id];
+    const requestId = humanRequestId(options.currentRunId, node.id);
+    const response = options.humanResponses?.[requestId];
 
     if (!response) {
-      const prompt = interpolateAll(data.prompt ?? '', { context });
-      throw new HumanInputRequired(node.id, prompt, data.choices?.length ? data.choices : undefined);
+      throw new RunSuspended([{
+        id: requestId,
+        runId: options.currentRunId,
+        nodeId: node.id,
+        path: [...(options.subAgentPath ?? []), node.id],
+        prompt: interpolateAll(data.prompt ?? '', { context }),
+        ...(data.choices?.length && { choices: data.choices }),
+        requestedAt: new Date(),
+      }]);
     }
 
     const outputs: Record<string, unknown> = {

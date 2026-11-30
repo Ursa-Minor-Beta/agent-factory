@@ -58,8 +58,8 @@ export class MinimalRunRepository implements IRunRepository {
     return this.inner.getCheckpoint(id);
   }
 
-  claimWaiting(id: string, nodeId: string): Promise<boolean> {
-    return this.inner.claimWaiting(id, nodeId);
+  claimWaiting(id: string, requestId: string): Promise<boolean> {
+    return this.inner.claimWaiting(id, requestId);
   }
 
   findById(id: string): Promise<Run | null> {

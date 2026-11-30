@@ -24,7 +24,7 @@ Backend API for building and executing AI agent workflows using a node-graph sys
 - **Multi-User** - JWT auth + API keys
 - **Workspaces** - Organize agents, secrets, collections, and providers into isolated workspaces
 - **Streaming Chat** - Start a turn with `POST /api/agents/:id/chat/start`, follow it with `GET /api/runs/:runId/events` (SSE with event ids: reconnect via `Last-Event-ID`, any number of subscribers, continues across human-node pauses). `POST /api/agents/:id/chat/stream` (start + stream in one request) is kept for compatibility
-- **Human in the Loop** - `human` nodes pause a run (status `waiting`) until a person answers; the run is checkpointed to the database and holds no worker while waiting, survives restarts, and resumes via `POST /api/runs/:id/human-input/:nodeId`
+- **Human in the Loop** - `human` nodes pause a run (status `waiting`) until a person answers - also inside sub-agents (agent nodes and LLM agent tools), where the whole run pauses; the run is checkpointed to the database and holds no worker while waiting, survives restarts, and resumes via `POST /api/runs/:id/human-input/:requestId`
 - **Agent Schedules** - Run agents automatically: `cron` (5-field, or 6-field with leading seconds at least 10s apart, + `@daily`/`@weekly`/..., timezone-aware, optional `startAt`/`endAt`/`maxRuns`), `once` at a date, or fixed `interval`
   - `sessionMode: "session"` keeps all runs in one chat session (visible in chat UI; recreated if deleted, or continue an existing `sessionId`), `"incognito"` stores only the run
   - Overlap policy (`skip`/`allow`), auto-disable via `stopAfterFailures`, run-now, and upcoming-runs preview
@@ -98,7 +98,7 @@ On startup, the server creates:
 | `memory-search` | Search/retrieve memory records |
 | `memory-update` | Update existing memory records |
 | `memory-delete` | Delete memory records |
-| `human` | Pause for human input: `prompt` (templates allowed), optional `choices` (e.g. `["approve", "reject"]`); outputs `choice`, `data`, `respondedBy`, `respondedAt`. Top-level agents only |
+| `human` | Pause for human input: `prompt` (templates allowed), optional `choices` (e.g. `["approve", "reject"]`); outputs `choice`, `data`, `respondedBy`, `respondedAt`. Also inside sub-agents |
 
 Any non-input/output node can be disabled by setting `"disabled": true` on the node (next to `id`/`type`). Disabled nodes are skipped at runtime (status `skipped`, reason `Node disabled`), and nodes that depend on them are skipped as well.
 
@@ -283,16 +283,18 @@ When the run reaches it, nodes that don't depend on it still run, then the run g
 
 ```bash
 # Answer - the run resumes in the background (202); GET /api/runs/:id/events streams the rest
-curl -X POST http://localhost:3000/api/runs/<runId>/human-input/approve \
+# <requestId> = run.waitingFor[].id
+curl -X POST http://localhost:3000/api/runs/<runId>/human-input/<requestId> \
   -H "X-API-Key: af_live_..." -H "Content-Type: application/json" \
   -d '{"choice": "approve", "data": {"note": "lgtm"}}'
 ```
 
 - The paused run is stored as a checkpoint (node outputs, branch state, agent snapshot) - edits to the agent don't affect it; secrets, variables and providers are resolved again on resume
-- Parallel human nodes are answered one at a time; the run pauses again until all are answered. A second answer to the same request returns `409`
+- Human nodes inside sub-agents (agent nodes, including batch mode, and LLM agent tools) pause the top-level run: its `waitingFor` lists the nested request with `runId` (the sub-agent run) and `path` (`[callerNodeId, agentName, ..., nodeId]`). Answer it on the top-level run - every level resumes where it stopped (agent tools continue the LLM tool loop with the sub-agent's result)
+- Parallel requests are answered one at a time; the run pauses again until all are answered. A second answer to the same request returns `409`
 - Cancel a waiting run with the usual cancel endpoints
 - Chat runs: the waiting message is replaced by the reply when the resumed run finishes (persisted sessions), and `done` on the event stream carries the chat result
-- Not supported: human nodes inside sub-agents (the node fails), client tools after resume (no UI stream is attached)
+- Not supported: client tools after resume (no UI stream is attached)
 
 
 ## Environment Variables

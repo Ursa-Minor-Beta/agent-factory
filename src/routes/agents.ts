@@ -1071,11 +1071,14 @@ export async function agentRoutes(app: FastifyInstance) {
                 cancelled: { type: 'boolean', description: 'True if the request was cancelled' },
                 waiting: {
                   type: 'array',
-                  description: 'Run paused on human nodes - answer via POST /api/runs/:runId/human-input/:nodeId',
+                  description: 'Run paused on human nodes - answer via POST /api/runs/:runId/human-input/:requestId (requestId = waiting[].id)',
                   items: {
                     type: 'object',
                     properties: {
+                      id: { type: 'string' },
+                      runId: { type: 'string' },
                       nodeId: { type: 'string' },
+                      path: { type: 'array', items: { type: 'string' } },
                       prompt: { type: 'string' },
                       choices: { type: 'array', items: { type: 'string' } },
                       requestedAt: { type: 'string', format: 'date-time' },

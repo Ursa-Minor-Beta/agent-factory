@@ -10,49 +10,12 @@ import {
   DEFAULT_MAX_TOOL_CALLS,
   DEFAULT_TOOL_EXECUTION_MODE,
 } from './constants.js';
-import { applyExtraParams, buildToolErrorSummary, withToolCalls, resolveTools, executeClientTool, executeServerTool } from './utils.js';
+import { applyExtraParams, buildToolErrorSummary, withToolCalls, resolveTools, toToolBatchItem, runToolBatch, type ToolBatchItem, type LlmLoopState } from './utils.js';
+import { RunSuspended } from '../../suspend.js';
 import { config } from '../../../config/index.js';
 import { mcpToolCallName, type McpServerConfig } from './mcp.js';
 
 const MCP_BETA = 'mcp-client-2025-04-04';
-
-type ToolCallResult = {
-  toolUseId: string;
-  name: string;
-  result: unknown;
-};
-
-/**
- * Execute a single Anthropic tool call
- */
-async function executeSingleToolCall(
-  toolUse: Anthropic.ToolUseBlock,
-  toolMap: Map<string, ToolDefinition>,
-  options: ExecutionOptions,
-  nodeId: string
-): Promise<ToolCallResult> {
-  const toolDef = toolMap.get(toolUse.name);
-
-  if (!toolDef) {
-    return {
-      toolUseId: toolUse.id,
-      name: toolUse.name,
-      result: { error: `Unknown tool: ${toolUse.name}` },
-    };
-  }
-
-  try {
-    const result = toolDef.type === 'client'
-      ? await executeClientTool(toolUse.id, toolUse.name, toolUse.input as Record<string, unknown>, options)
-      : await executeServerTool(toolUse.id, toolDef, toolUse.input as Record<string, unknown>, options, nodeId);
-
-    return { toolUseId: toolUse.id, name: toolUse.name, result };
-  }
-  catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    return { toolUseId: toolUse.id, name: toolUse.name, result: { error: errorMessage } };
-  }
-}
 
 /**
  * Build initial messages array with history and user message
@@ -225,112 +188,100 @@ export async function callAnthropic(
   const toolMap = new Map<string, ToolDefinition>();
   resolvedTools?.forEach((tool) => toolMap.set(tool.name, tool));
 
-  const messages = buildInitialMessages(conversationHistory, userPrompt);
   const model = data.model || DEFAULT_ANTHROPIC_MODEL;
   const maxTokens = data.maxTokens ?? DEFAULT_MAX_TOKENS;
+  const executionMode = data.toolExecutionMode ?? DEFAULT_TOOL_EXECUTION_MODE;
   // Config limit overrides node settings if defined
   const nodeMaxToolCalls = data.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS;
   const maxIterations = config.llm.maxToolCalls !== undefined
     ? Math.min(nodeMaxToolCalls, config.llm.maxToolCalls)
     : nodeMaxToolCalls;
 
-  const totalUsage = {
+  // Resuming after an agent tool paused on human nodes: continue that tool batch
+  const resume = options.resumeState as LlmLoopState<Anthropic.MessageParam[], typeof initialUsage> | undefined;
+  const initialUsage = {
     inputTokens: 0,
     outputTokens: 0,
     cacheCreationTokens: 0,
     cacheReadTokens: 0,
   };
-  const executedToolCalls: ExecutedToolCall[] = [];
-  let iterations = 0;
+  const messages = resume?.conversation ?? buildInitialMessages(conversationHistory, userPrompt);
+  const totalUsage = resume?.usage ?? initialUsage;
+  const executedToolCalls: ExecutedToolCall[] = resume?.executedToolCalls ?? [];
+  let iterations = resume?.iterations ?? 0;
+  let batch: ToolBatchItem[] | undefined = resume?.batch;
 
   // Tool loop: call API until no more tool calls or max iterations
   while (true) {
-    // Guard: max iterations exceeded
-    if (iterations >= maxIterations) {
-      throw new NodeExecutionError(
-        `Exceeded maximum tool call iterations (${maxIterations}).\nTools called:\n${buildToolErrorSummary(executedToolCalls)}`,
-        { toolCalls: executedToolCalls }
-      );
-    }
-    iterations++;
+    if (!batch) {
+      // Guard: max iterations exceeded
+      if (iterations >= maxIterations) {
+        throw new NodeExecutionError(
+          `Exceeded maximum tool call iterations (${maxIterations}).\nTools called:\n${buildToolErrorSummary(executedToolCalls)}`,
+          { toolCalls: executedToolCalls }
+        );
+      }
+      iterations++;
 
-    const response = await makeApiCall(client, model, maxTokens, systemPrompt, messages, anthropicTools, data.extraParams, data.mcpServers)
-      .catch((error: unknown) => {
-        throw withToolCalls(error, executedToolCalls);
-      });
-    totalUsage.inputTokens += response.usage.input_tokens;
-    totalUsage.outputTokens += response.usage.output_tokens;
-    // Anthropic-specific: cache tokens (may not be present in all responses)
-    const usageWithCache = response.usage as {
-      input_tokens: number;
-      output_tokens: number;
-      cache_creation_input_tokens?: number;
-      cache_read_input_tokens?: number;
-    };
-    totalUsage.cacheCreationTokens += usageWithCache.cache_creation_input_tokens ?? 0;
-    totalUsage.cacheReadTokens += usageWithCache.cache_read_input_tokens ?? 0;
+      const response = await makeApiCall(client, model, maxTokens, systemPrompt, messages, anthropicTools, data.extraParams, data.mcpServers)
+        .catch((error: unknown) => {
+          throw withToolCalls(error, executedToolCalls);
+        });
+      totalUsage.inputTokens += response.usage.input_tokens;
+      totalUsage.outputTokens += response.usage.output_tokens;
+      // Anthropic-specific: cache tokens (may not be present in all responses)
+      const usageWithCache = response.usage as {
+        input_tokens: number;
+        output_tokens: number;
+        cache_creation_input_tokens?: number;
+        cache_read_input_tokens?: number;
+      };
+      totalUsage.cacheCreationTokens += usageWithCache.cache_creation_input_tokens ?? 0;
+      totalUsage.cacheReadTokens += usageWithCache.cache_read_input_tokens ?? 0;
 
-    executedToolCalls.push(...extractMcpToolCalls(response.content));
+      executedToolCalls.push(...extractMcpToolCalls(response.content));
 
-    // Long server-side (MCP) turn paused: resend with the partial assistant turn to let it continue
-    if ((response.stop_reason as string) === 'pause_turn') {
+      // Long server-side (MCP) turn paused: resend with the partial assistant turn to let it continue
+      if ((response.stop_reason as string) === 'pause_turn') {
+        messages.push({ role: 'assistant', content: response.content });
+        continue;
+      }
+
+      const toolUses = extractToolUses(response.content);
+
+      // Done: no tool calls requested
+      if (toolUses.length === 0) {
+        // Build usage object, only include optional fields if non-zero
+        const usage: ProviderCallResult['usage'] = {
+          inputTokens: totalUsage.inputTokens,
+          outputTokens: totalUsage.outputTokens,
+        };
+        if (totalUsage.cacheCreationTokens > 0) usage.cacheCreationTokens = totalUsage.cacheCreationTokens;
+        if (totalUsage.cacheReadTokens > 0) usage.cacheReadTokens = totalUsage.cacheReadTokens;
+
+        return {
+          response: extractTextResponse(response.content),
+          usage,
+          toolCalls: executedToolCalls.length > 0 ? executedToolCalls : undefined,
+        };
+      }
+
       messages.push({ role: 'assistant', content: response.content });
-      continue;
+      batch = toolUses.map((toolUse) => toToolBatchItem(toolUse.id, toolUse.name, toolUse.input as Record<string, unknown>, toolMap));
     }
 
-    const toolUses = extractToolUses(response.content);
-
-    // Done: no tool calls requested
-    if (toolUses.length === 0) {
-      // Build usage object, only include optional fields if non-zero
-      const usage: ProviderCallResult['usage'] = {
-        inputTokens: totalUsage.inputTokens,
-        outputTokens: totalUsage.outputTokens,
-      };
-      if (totalUsage.cacheCreationTokens > 0) usage.cacheCreationTokens = totalUsage.cacheCreationTokens;
-      if (totalUsage.cacheReadTokens > 0) usage.cacheReadTokens = totalUsage.cacheReadTokens;
-
-      return {
-        response: extractTextResponse(response.content),
-        usage,
-        toolCalls: executedToolCalls.length > 0 ? executedToolCalls : undefined,
-      };
+    // Execute tools; an agent tool waiting on a human pauses the node with the loop state
+    const requests = await runToolBatch(batch, executionMode, toolMap, options, nodeId);
+    if (requests.length > 0) {
+      const state: LlmLoopState<Anthropic.MessageParam[], typeof totalUsage> = { conversation: messages, iterations, usage: totalUsage, executedToolCalls, batch };
+      throw new RunSuspended(requests, state);
     }
 
-    // Execute tools and continue loop
-    messages.push({ role: 'assistant', content: response.content });
-    const executionMode = data.toolExecutionMode ?? DEFAULT_TOOL_EXECUTION_MODE;
-    const toolResults: Anthropic.ToolResultBlockParam[] = [];
-
-    if (executionMode === 'sequential') {
-      // Execute tools one by one
-      for (const toolUse of toolUses) {
-        const callResult = await executeSingleToolCall(toolUse, toolMap, options, nodeId);
-        executedToolCalls.push({ id: toolUse.id, name: callResult.name, input: toolUse.input as Record<string, unknown>, result: callResult.result });
-        toolResults.push({
-          type: 'tool_result',
-          tool_use_id: callResult.toolUseId,
-          content: JSON.stringify(callResult.result),
-        });
-      }
-    }
-    else {
-      // Execute tools in parallel
-      const callResults = await Promise.all(
-        toolUses.map((toolUse) => executeSingleToolCall(toolUse, toolMap, options, nodeId))
-      );
-
-      for (let i = 0; i < toolUses.length; i++) {
-        const toolUse = toolUses[i]!;
-        const callResult = callResults[i]!;
-        executedToolCalls.push({ id: toolUse.id, name: callResult.name, input: toolUse.input as Record<string, unknown>, result: callResult.result });
-        toolResults.push({
-          type: 'tool_result',
-          tool_use_id: callResult.toolUseId,
-          content: JSON.stringify(callResult.result),
-        });
-      }
-    }
+    const toolResults: Anthropic.ToolResultBlockParam[] = batch.map((item) => {
+      executedToolCalls.push({ id: item.id, name: item.name, input: item.input, result: item.result });
+      return { type: 'tool_result', tool_use_id: item.id, content: JSON.stringify(item.result) };
+    });
     messages.push({ role: 'user', content: toolResults });
+    batch = undefined;
   }
 }

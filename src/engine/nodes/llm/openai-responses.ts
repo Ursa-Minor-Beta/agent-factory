@@ -11,54 +11,10 @@ import {
   DEFAULT_MAX_TOOL_CALLS,
   DEFAULT_TOOL_EXECUTION_MODE,
 } from './constants.js';
-import { applyExtraParams, callWithUnsupportedParamRetry, buildToolErrorSummary, withToolCalls, resolveTools, executeClientTool, executeServerTool } from './utils.js';
+import { applyExtraParams, callWithUnsupportedParamRetry, buildToolErrorSummary, withToolCalls, resolveTools, toToolBatchItem, runToolBatch, type ToolBatchItem, type LlmLoopState } from './utils.js';
+import { RunSuspended } from '../../suspend.js';
 import { config } from '../../../config/index.js';
 import { mcpToolCallName, type McpServerConfig } from './mcp.js';
-
-type ToolCallResult = {
-  callId: string;
-  name: string;
-  input: Record<string, unknown>;
-  result: unknown;
-};
-
-/**
- * Execute a single Responses API function call
- */
-async function executeSingleToolCall(
-  toolCall: OpenAI.Responses.ResponseFunctionToolCall,
-  toolMap: Map<string, ToolDefinition>,
-  options: ExecutionOptions,
-  nodeId: string
-): Promise<ToolCallResult> {
-  const toolName = toolCall.name;
-  const toolDef = toolMap.get(toolName);
-  const base = { callId: toolCall.call_id, name: toolName };
-
-  let toolArgs: Record<string, unknown>;
-  try {
-    toolArgs = JSON.parse(toolCall.arguments || '{}');
-  }
-  catch {
-    return { ...base, input: {}, result: { error: 'Invalid JSON in tool arguments' } };
-  }
-
-  if (!toolDef) {
-    return { ...base, input: toolArgs, result: { error: `Unknown tool: ${toolName}` } };
-  }
-
-  try {
-    const result = toolDef.type === 'client'
-      ? await executeClientTool(toolCall.call_id, toolName, toolArgs, options)
-      : await executeServerTool(toolCall.call_id, toolDef, toolArgs, options, nodeId);
-
-    return { ...base, input: toolArgs, result };
-  }
-  catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    return { ...base, input: toolArgs, result: { error: errorMessage } };
-  }
-}
 
 /**
  * Convert node MCP servers to Responses `mcp` tools (OpenAI calls the servers itself)
@@ -179,7 +135,15 @@ export async function callOpenAIResponses(
     baseURL: provider.baseUrl,
   });
 
-  const input = buildInitialInput(conversationHistory, userPrompt);
+  // Resuming after an agent tool paused on human nodes: continue that tool batch
+  const resume = options.resumeState as LlmLoopState<OpenAI.Responses.ResponseInputItem[], typeof initialUsage> | undefined;
+  const initialUsage = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedTokens: 0,
+    reasoningTokens: 0,
+  };
+  const input = resume?.conversation ?? buildInitialInput(conversationHistory, userPrompt);
 
   // Resolve builtin tools to get their full definitions (with parameters)
   const resolvedTools = resolveTools(data.tools, options.clientTools, nodeId);
@@ -214,94 +178,89 @@ export async function callOpenAIResponses(
   const maxIterations = config.llm.maxToolCalls !== undefined
     ? Math.min(nodeMaxToolCalls, config.llm.maxToolCalls)
     : nodeMaxToolCalls;
-  const totalUsage = {
-    inputTokens: 0,
-    outputTokens: 0,
-    cachedTokens: 0,
-    reasoningTokens: 0,
-  };
-  const executedToolCalls: ExecutedToolCall[] = [];
-  let iterations = 0;
+  const executionMode = data.toolExecutionMode ?? DEFAULT_TOOL_EXECUTION_MODE;
+  const totalUsage = resume?.usage ?? initialUsage;
+  const executedToolCalls: ExecutedToolCall[] = resume?.executedToolCalls ?? [];
+  let iterations = resume?.iterations ?? 0;
+  let batch: ToolBatchItem[] | undefined = resume?.batch;
 
   // Tool loop: call API until no more function calls or max iterations
   while (true) {
-    // Guard: max iterations exceeded
-    if (iterations >= maxIterations) {
-      throw new NodeExecutionError(
-        `Exceeded maximum tool call iterations (${maxIterations}).\nTools called:\n${buildToolErrorSummary(executedToolCalls)}`,
-        { toolCalls: executedToolCalls }
+    if (!batch) {
+      // Guard: max iterations exceeded
+      if (iterations >= maxIterations) {
+        throw new NodeExecutionError(
+          `Exceeded maximum tool call iterations (${maxIterations}).\nTools called:\n${buildToolErrorSummary(executedToolCalls)}`,
+          { toolCalls: executedToolCalls }
+        );
+      }
+      iterations++;
+
+      const response = await makeApiCall(apiParams).catch((error: unknown) => {
+        throw withToolCalls(error, executedToolCalls);
+      });
+      totalUsage.inputTokens += response.usage?.input_tokens ?? 0;
+      totalUsage.outputTokens += response.usage?.output_tokens ?? 0;
+      totalUsage.cachedTokens += response.usage?.input_tokens_details?.cached_tokens ?? 0;
+      totalUsage.reasoningTokens += response.usage?.output_tokens_details?.reasoning_tokens ?? 0;
+
+      if (response.error) {
+        throw new NodeExecutionError(`OpenAI API error: ${response.error.code} ${response.error.message}`, { toolCalls: executedToolCalls });
+      }
+
+      // MCP calls are executed by OpenAI; record them for the node output
+      for (const item of response.output) {
+        if (item.type === 'mcp_call') {
+          executedToolCalls.push({
+            id: item.id,
+            name: mcpToolCallName(item.server_label, item.name),
+            input: parseJsonObject(item.arguments),
+            result: item.error ? { error: item.error } : item.output,
+          });
+        }
+      }
+
+      const toolCalls = response.output.filter(
+        (item): item is OpenAI.Responses.ResponseFunctionToolCall => item.type === 'function_call'
       );
-    }
-    iterations++;
 
-    const response = await makeApiCall(apiParams).catch((error: unknown) => {
-      throw withToolCalls(error, executedToolCalls);
-    });
-    totalUsage.inputTokens += response.usage?.input_tokens ?? 0;
-    totalUsage.outputTokens += response.usage?.output_tokens ?? 0;
-    totalUsage.cachedTokens += response.usage?.input_tokens_details?.cached_tokens ?? 0;
-    totalUsage.reasoningTokens += response.usage?.output_tokens_details?.reasoning_tokens ?? 0;
+      // Done: no function calls requested
+      if (toolCalls.length === 0) {
+        // Build usage object, only include optional fields if non-zero
+        const usage: ProviderCallResult['usage'] = {
+          inputTokens: totalUsage.inputTokens,
+          outputTokens: totalUsage.outputTokens,
+        };
+        if (totalUsage.cachedTokens > 0) usage.cachedTokens = totalUsage.cachedTokens;
+        if (totalUsage.reasoningTokens > 0) usage.reasoningTokens = totalUsage.reasoningTokens;
 
-    if (response.error) {
-      throw new NodeExecutionError(`OpenAI API error: ${response.error.code} ${response.error.message}`, { toolCalls: executedToolCalls });
-    }
-
-    // MCP calls are executed by OpenAI; record them for the node output
-    for (const item of response.output) {
-      if (item.type === 'mcp_call') {
-        executedToolCalls.push({
-          id: item.id,
-          name: mcpToolCallName(item.server_label, item.name),
-          input: parseJsonObject(item.arguments),
-          result: item.error ? { error: item.error } : item.output,
-        });
+        return {
+          response: response.output_text ?? '',
+          usage,
+          toolCalls: executedToolCalls.length > 0 ? executedToolCalls : undefined,
+        };
       }
+
+      // Echo model output (reasoning, function calls) back as input for the next turn
+      input.push(...(response.output as OpenAI.Responses.ResponseInputItem[]));
+      batch = toolCalls.map((toolCall) => toToolBatchItem(toolCall.call_id, toolCall.name, toolCall.arguments, toolMap));
     }
 
-    const toolCalls = response.output.filter(
-      (item): item is OpenAI.Responses.ResponseFunctionToolCall => item.type === 'function_call'
-    );
-
-    // Done: no function calls requested
-    if (toolCalls.length === 0) {
-      // Build usage object, only include optional fields if non-zero
-      const usage: ProviderCallResult['usage'] = {
-        inputTokens: totalUsage.inputTokens,
-        outputTokens: totalUsage.outputTokens,
-      };
-      if (totalUsage.cachedTokens > 0) usage.cachedTokens = totalUsage.cachedTokens;
-      if (totalUsage.reasoningTokens > 0) usage.reasoningTokens = totalUsage.reasoningTokens;
-
-      return {
-        response: response.output_text ?? '',
-        usage,
-        toolCalls: executedToolCalls.length > 0 ? executedToolCalls : undefined,
-      };
+    // Execute tools; an agent tool waiting on a human pauses the node with the loop state
+    const requests = await runToolBatch(batch, executionMode, toolMap, options, nodeId);
+    if (requests.length > 0) {
+      const state: LlmLoopState<OpenAI.Responses.ResponseInputItem[], typeof totalUsage> = { conversation: input, iterations, usage: totalUsage, executedToolCalls, batch };
+      throw new RunSuspended(requests, state);
     }
 
-    // Echo model output (reasoning, function calls) back as input for the next turn
-    input.push(...(response.output as OpenAI.Responses.ResponseInputItem[]));
-    const executionMode = data.toolExecutionMode ?? DEFAULT_TOOL_EXECUTION_MODE;
-
-    const callResults: ToolCallResult[] = [];
-    if (executionMode === 'sequential') {
-      for (const toolCall of toolCalls) {
-        callResults.push(await executeSingleToolCall(toolCall, toolMap, options, nodeId));
-      }
-    }
-    else {
-      callResults.push(...await Promise.all(
-        toolCalls.map((toolCall) => executeSingleToolCall(toolCall, toolMap, options, nodeId))
-      ));
-    }
-
-    for (const callResult of callResults) {
-      executedToolCalls.push({ id: callResult.callId, name: callResult.name, input: callResult.input, result: callResult.result });
+    for (const item of batch) {
+      executedToolCalls.push({ id: item.id, name: item.name, input: item.input, result: item.result });
       input.push({
         type: 'function_call_output',
-        call_id: callResult.callId,
-        output: JSON.stringify(callResult.result),
+        call_id: item.id,
+        output: JSON.stringify(item.result),
       });
     }
+    batch = undefined;
   }
 }

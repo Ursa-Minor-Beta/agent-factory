@@ -1,6 +1,8 @@
 import type { Agent } from '../../domain/entities/Agent.js';
 import type { NodeState, HumanInputRequest, HumanInputResponse } from '../../domain/entities/Run.js';
-import type { ExecutionContextSnapshot } from '../context.js';
+import type { RunCheckpoint } from '../suspend.js';
+
+export type { RunCheckpoint };
 import type { ProviderConfig } from '../nodes/index.js';
 import type { SubAgentNodeEvent, ClientToolCall, ToolCallEvent } from '../nodes/base.js';
 import type { ClientToolDefinition } from '../tools/types.js';
@@ -47,28 +49,9 @@ export interface WorkerExecutionConfig {
   resume?: ResumeConfig;
 }
 
-/**
- * Everything needed to continue a run paused on human nodes, stored (as JSON) on the run.
- * Secrets, variables and providers are not stored - they are resolved again on resume.
- */
-export interface RunCheckpoint {
-  version: 1;
-  /** Agent as it was when the run started - later edits don't affect the paused run */
-  agent: Agent;
-  input: Record<string, unknown>;
-  userId: string;
-  context: ExecutionContextSnapshot;
-  /** Completed/skipped nodes - not executed again */
-  finishedNodeIds: string[];
-  outputNodeStates: Record<string, NodeState>;
-  files: string[];
-  sessionContext?: SessionContext;
-  maxParallelNodes?: number;
-}
-
 export interface ResumeConfig {
   checkpoint: RunCheckpoint;
-  /** Answers to human nodes by nodeId */
+  /** Answers to human nodes by request id (HumanInputRequest.id) - passed down to sub-agent runs */
   humanResponses: Record<string, HumanInputResponse>;
 }
 
