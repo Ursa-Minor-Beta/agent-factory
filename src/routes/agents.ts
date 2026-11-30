@@ -9,15 +9,14 @@ import { requireAuth, requireAdmin } from '../middleware/auth.js';
 import { NODE_TYPES, type AgentQueryOptions } from '../domain/entities/Agent.js';
 import type { AuthenticatedUser } from '../middleware/auth.js';
 import { validateWorkflow } from '../engine/graph.js';
-import { getNodeStatusText } from '../engine/nodes/definitions.js';
-import type { SubAgentNodeEvent, ClientToolCall, ToolCallEvent } from '../engine/nodes/base.js';
 import type { ClientToolDefinition, ToolParameters } from '../engine/tools/types.js';
 import { AgentExecutionError } from '../utils/errors.js';
 import {
   CHAT_AGENT,
   AGENT_BUILDER,
 } from '../engine/agents/index.js';
-import { isOriginAllowed } from '../utils/cors.js';
+import { openSse } from '../utils/sse.js';
+import { isFinalRunEvent, chatOutcome, type RunStreamEvent } from '../services/run-events.service.js';
 import * as agentExportService from '../domain/services/agent-export.service.js';
 import * as agentImportService from '../domain/services/agent-import.service.js';
 import * as githubSyncService from '../domain/services/github-sync.service.js';
@@ -139,6 +138,41 @@ const agentSchema = {
   },
 };
 
+const chatStartBodySchema = {
+  type: 'object',
+  required: ['input'],
+  properties: {
+    input: { type: 'object', additionalProperties: true },
+    sessionId: { type: 'string' },
+    incognito: { type: 'boolean', default: false },
+    sessionName: { type: 'string', minLength: 1, maxLength: 200, description: 'Name for the session if a new one is created (ignored when continuing an existing session)' },
+    maxParallelNodes: { type: 'integer', minimum: 1, maximum: 20, default: config.engine.defaultParallelNodes, description: 'Max workflow nodes executed in parallel (1 = sequential)' },
+    clientTools: {
+      type: 'array',
+      description: 'Tools executed by the client. Calls arrive as "client-tool-call" SSE events; answer via POST /api/runs/:id/tool-results. Added to the LLM nodes listed in nodeIds, or to every LLM node of this agent if omitted (never to sub-agents).',
+      items: {
+        type: 'object',
+        required: ['name', 'description', 'parameters'],
+        properties: {
+          name: { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,64}$' },
+          description: { type: 'string' },
+          parameters: { type: 'object', additionalProperties: true },
+          nodeIds: { type: 'array', items: { type: 'string' }, description: 'LLM node ids that get this tool. Omit for all LLM nodes' },
+        },
+      },
+    },
+  },
+};
+
+interface ChatStartBody {
+  input: Record<string, unknown>;
+  sessionId?: string;
+  incognito?: boolean;
+  sessionName?: string;
+  maxParallelNodes?: number;
+  clientTools?: Array<{ name: string; description: string; parameters: ToolParameters; nodeIds?: string[] }>;
+}
+
 export async function agentRoutes(app: FastifyInstance) {
   const agentService = new AgentService(
     container.agentRepository,
@@ -166,6 +200,30 @@ export async function agentRoutes(app: FastifyInstance) {
     container.userSecretRepository,
     container.userVariableRepository
   );
+
+  /**
+   * Start a chat turn in a worker; its result (saved session messages) is published to the run's
+   * event stream as 'done' / 'error', or 'waiting' when the run pauses on human nodes.
+   */
+  const startChat = async (userId: string, agentId: string, body: ChatStartBody) => {
+    // Force type: client tools can never be turned into builtin/agent tools by the caller
+    const clientTools: ClientToolDefinition[] | undefined = body.clientTools?.map((t) => ({
+      type: 'client',
+      name: t.name,
+      description: t.description,
+      parameters: t.parameters,
+      nodeIds: t.nodeIds,
+    }));
+    const ctx = await sessionService.chatStream(userId, agentId, body.input, {
+      sessionId: body.sessionId,
+      incognito: body.incognito,
+      maxParallelNodes: body.maxParallelNodes,
+      title: body.sessionName,
+      clientTools,
+    });
+    container.runEvents.track(ctx.init.runId, ctx.finalize().then(chatOutcome));
+    return ctx.init;
+  };
 
   // List agents
   app.get('/api/agents', {
@@ -1011,6 +1069,19 @@ export async function agentRoutes(app: FastifyInstance) {
                 runId: { type: 'string' },
                 isNewSession: { type: 'boolean' },
                 cancelled: { type: 'boolean', description: 'True if the request was cancelled' },
+                waiting: {
+                  type: 'array',
+                  description: 'Run paused on human nodes - answer via POST /api/runs/:runId/human-input/:nodeId',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      nodeId: { type: 'string' },
+                      prompt: { type: 'string' },
+                      choices: { type: 'array', items: { type: 'string' } },
+                      requestedAt: { type: 'string', format: 'date-time' },
+                    },
+                  },
+                },
               },
             },
           },
@@ -1063,11 +1134,12 @@ export async function agentRoutes(app: FastifyInstance) {
   });
 
   // Chat with agent (SSE streaming mode)
-  app.post('/api/agents/:id/chat/stream', {
+  // Start a chat turn without waiting: follow it via GET /api/runs/:runId/events
+  app.post('/api/agents/:id/chat/start', {
     schema: {
       tags: ['agents'],
-      summary: 'Chat with agent (streaming)',
-      description: 'Send input to an agent and get streaming updates via SSE. Returns runId immediately so you can cancel.',
+      summary: 'Start chat turn',
+      description: 'Start a chat turn and return its runId immediately. Follow progress via GET /api/runs/:runId/events (SSE); the stream ends with "done"/"error", or reports "waiting" when the run pauses on human nodes and continues on the same runId once they are answered.',
       security: [{ bearerAuth: [] }, { apiKey: [] }],
       params: {
         type: 'object',
@@ -1075,277 +1147,90 @@ export async function agentRoutes(app: FastifyInstance) {
           id: { type: 'string' },
         },
       },
-      body: {
-        type: 'object',
-        required: ['input'],
-        properties: {
-          input: { type: 'object', additionalProperties: true },
-          sessionId: { type: 'string' },
-          incognito: { type: 'boolean', default: false },
-          sessionName: { type: 'string', minLength: 1, maxLength: 200, description: 'Name for the session if a new one is created (ignored when continuing an existing session)' },
-          maxParallelNodes: { type: 'integer', minimum: 1, maximum: 20, default: config.engine.defaultParallelNodes, description: 'Max workflow nodes executed in parallel (1 = sequential)' },
-          clientTools: {
-            type: 'array',
-            description: 'Tools executed by the client. Calls arrive as "client-tool-call" SSE events; answer via POST /api/runs/:id/tool-results. Added to the LLM nodes listed in nodeIds, or to every LLM node of this agent if omitted (never to sub-agents).',
-            items: {
+      body: chatStartBodySchema,
+      response: {
+        200: {
+          type: 'object',
+          properties: {
+            success: { type: 'boolean' },
+            data: {
               type: 'object',
-              required: ['name', 'description', 'parameters'],
               properties: {
-                name: { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,64}$' },
-                description: { type: 'string' },
-                parameters: { type: 'object', additionalProperties: true },
-                nodeIds: { type: 'array', items: { type: 'string' }, description: 'LLM node ids that get this tool. Omit for all LLM nodes' },
+                runId: { type: 'string' },
+                sessionId: { type: 'string', nullable: true },
+                isNewSession: { type: 'boolean' },
               },
             },
           },
         },
+        400: errorSchema,
+        401: errorSchema,
+        403: errorSchema,
+        404: errorSchema,
       },
     },
     preHandler: requireAuth,
   }, async (request, reply) => {
     const { userId } = request.user as { userId: string };
     const { id: agentId } = request.params as { id: string };
-    const { input, sessionId, incognito, maxParallelNodes, sessionName, clientTools: rawClientTools } = request.body as {
-      input: Record<string, unknown>;
-      sessionId?: string;
-      incognito?: boolean;
-      sessionName?: string;
-      maxParallelNodes?: number;
-      clientTools?: Array<{ name: string; description: string; parameters: ToolParameters; nodeIds?: string[] }>;
-    };
-    // Force type: client tools can never be turned into builtin/agent tools by the caller
-    const clientTools: ClientToolDefinition[] | undefined = rawClientTools?.map((t) => ({
-      type: 'client',
-      name: t.name,
-      description: t.description,
-      parameters: t.parameters,
-      nodeIds: t.nodeIds,
-    }));
+    const init = await startChat(userId, agentId, request.body as ChatStartBody);
+    return reply.send({ success: true, data: init });
+  });
 
-    // Set SSE headers with CORS
-    const requestOrigin = request.headers.origin;
-    const { allowedOrigins } = config.cors;
+  // Legacy: start + stream in one request (same events as /chat/start + GET /api/runs/:id/events)
+  app.post('/api/agents/:id/chat/stream', {
+    schema: {
+      tags: ['agents'],
+      summary: 'Chat with agent (streaming)',
+      description: 'Start a chat turn and stream its events via SSE in the same response ("init" first). A pause on human nodes ends this stream with "done" carrying `waiting`. Prefer POST /chat/start + GET /api/runs/:runId/events, which can reconnect and follows the run across pauses.',
+      security: [{ bearerAuth: [] }, { apiKey: [] }],
+      params: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+        },
+      },
+      body: chatStartBodySchema,
+    },
+    preHandler: requireAuth,
+  }, async (request, reply) => {
+    const { userId } = request.user as { userId: string };
+    const { id: agentId } = request.params as { id: string };
+    const body = request.body as ChatStartBody;
 
-    // Determine allowed origin for CORS
-    let allowOrigin: string | undefined;
-    if (requestOrigin) {
-      // If allowedOrigins is empty, allow all origins
-      if (allowedOrigins.length === 0) {
-        allowOrigin = requestOrigin;
-      }
-      else if (isOriginAllowed(requestOrigin, allowedOrigins)) {
-        allowOrigin = requestOrigin;
-      }
-      // If origin not allowed, don't set CORS headers (will fail in browser)
-    }
-
-    const headers: Record<string, string> = {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      'Connection': 'keep-alive',
-    };
-
-    if (allowOrigin) {
-      headers['Access-Control-Allow-Origin'] = allowOrigin;
-      headers['Access-Control-Allow-Credentials'] = 'true';
-    }
-
-    reply.raw.writeHead(200, headers);
-
-    const sendEvent = (event: string, data: unknown) => {
-      if (reply.raw.writable) {
-        reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-      }
-    };
-
-    // Track all listeners for cleanup
-    type NodeEventHandler = (e: { runId: string; nodeId: string; nodeType: string }) => void;
-    type RunEventHandler = (e: { runId: string; error?: string }) => void;
-    type SubAgentEventHandler = (e: { runId: string; event: SubAgentNodeEvent }) => void;
-    type ClientToolCallHandler = (e: { runId: string; call: ClientToolCall }) => void;
-    type ToolCallHandler = (e: { runId: string; event: ToolCallEvent }) => void;
-    const listeners: Array<{ event: string; handler: NodeEventHandler | RunEventHandler | SubAgentEventHandler | ClientToolCallHandler | ToolCallHandler }> = [];
-    let cleanedUp = false;
-    let activeRunId: string | undefined;
-
-    const cleanupAll = () => {
-      if (cleanedUp) return;
-      cleanedUp = true;
-      for (const { event, handler } of listeners) {
-        container.runManager.removeListener(event, handler);
-      }
-    };
-
-    // Set up close handler early to ensure cleanup on disconnect
-    request.raw.on('close', cleanupAll);
-
-    // SSE comment as heartbeat - proxies drop a stream that stays silent while the LLM is thinking
-    const heartbeat = setInterval(() => {
-      if (reply.raw.writable) reply.raw.write(': ping\n\n');
-    }, 15_000);
-
-    // Response 'close' fires on client disconnect (or after normal end, when cleanup already ran)
-    reply.raw.on('close', () => {
-      clearInterval(heartbeat);
-      cleanupAll();
+    let runId: string | undefined;
+    let unsubscribe = () => {};
+    const sse = openSse(request, reply, () => {
+      unsubscribe();
       // Nobody can answer client tool calls anymore - stop the run instead of waiting for timeouts
-      if (activeRunId && clientTools?.length && container.runManager.isRunActive(activeRunId)) {
-        container.runManager.cancelRun(activeRunId).catch(() => {});
+      if (runId && body.clientTools?.length && container.runManager.isRunActive(runId)) {
+        container.runManager.cancelRun(runId).catch(() => {});
       }
     });
 
     try {
-      // Start chat (returns immediately with runId)
-      const ctx = await sessionService.chatStream(userId, agentId, input, {
-        sessionId,
-        incognito,
-        maxParallelNodes,
-        title: sessionName,
-        clientTools,
-      });
-      activeRunId = ctx.init.runId;
+      const init = await startChat(userId, agentId, body);
+      runId = init.runId;
+      sse.send('init', init);
 
-      // Send init event with runId
-      sendEvent('init', ctx.init);
-
-      const runId = ctx.init.runId;
-
-      // Get status text for node execution (only show for 'started' status)
-      const getStatusText = (nodeType: string, status: string): string => {
-        return status === 'started' ? getNodeStatusText(nodeType) : '';
+      const forward = (e: RunStreamEvent) => {
+        // This stream ends at a pause - the result (with `waiting`) is sent as 'done'
+        const event = e.event === 'waiting' ? 'done' : e.event;
+        sse.send(event, e.data);
+        if (isFinalRunEvent(event)) sse.end();
       };
-
-      // Set up event listeners for this run
-      const onNodeStarted: NodeEventHandler = (e) => {
-        if (e.runId === runId) sendEvent('status', { nodeId: e.nodeId, status: 'started', statusText: getStatusText(e.nodeType, 'started') });
-      };
-      const onNodeCompleted: NodeEventHandler = (e) => {
-        if (e.runId === runId) sendEvent('status', { nodeId: e.nodeId, status: 'completed', statusText: '' });
-      };
-      const onNodeFailed: NodeEventHandler = (e) => {
-        if (e.runId === runId) sendEvent('status', { nodeId: e.nodeId, status: 'failed', statusText: '' });
-      };
-      const onNodeSkipped: NodeEventHandler = (e) => {
-        if (e.runId === runId) sendEvent('status', { nodeId: e.nodeId, status: 'skipped', statusText: '' });
-      };
-      // [topNode, agentA, nodeA, agentB, nodeB] -> "topNode / agentA: nodeA / agentB: nodeB"
-      const formatSubAgentPath = (path: string[]): string => {
-        const [topNodeId, ...rest] = path;
-        const segments = [topNodeId];
-        for (let i = 0; i < rest.length; i += 2) {
-          segments.push(`${rest[i]}: ${rest[i + 1]}`);
-        }
-        return segments.join(' / ');
-      };
-      const onSubAgentNode: SubAgentEventHandler = ({ runId: rootRunId, event }) => {
-        if (rootRunId !== runId) return;
-        sendEvent('subagent-status', {
-          agentId: event.agentId,
-          agentName: event.agentName,
-          path: formatSubAgentPath(event.path),
-          nodeId: event.nodeId,
-          nodeType: event.nodeType,
-          status: event.status,
-          statusText: getStatusText(event.nodeType, event.status),
-          ...(event.error ? { error: event.error } : {}),
-        });
-      };
-      const onClientToolCall: ClientToolCallHandler = (e) => {
-        if (e.runId === runId) sendEvent('client-tool-call', { runId, ...e.call });
-      };
-      const onToolCall: ToolCallHandler = ({ runId: rootRunId, event }) => {
-        if (rootRunId !== runId) return;
-        sendEvent('tool-call', { ...event, path: formatSubAgentPath(event.path) });
-      };
-
-      // Wait for run to complete
-      const onComplete: RunEventHandler = (e) => {
-        if (e.runId !== runId) return;
-        cleanupAll();
-
-        ctx.finalize().then((result) => {
-          sendEvent('done', result);
-          reply.raw.end();
-        }).catch((err) => {
-          sendEvent('error', {
-            code: err.code ?? 'AGENT_EXECUTION_ERROR',
-            message: err.message,
-            runId,
-          });
-          reply.raw.end();
-        });
-      };
-
-      const onFail: RunEventHandler = (e) => {
-        if (e.runId !== runId) return;
-        cleanupAll();
-
-        // finalize() saves the failed-run message to the session, then rejects with the run error
-        ctx.finalize().catch(() => {}).finally(() => {
-          sendEvent('error', {
-            code: 'AGENT_EXECUTION_ERROR',
-            message: e.error,
-            runId,
-          });
-          reply.raw.end();
-        });
-      };
-
-      const onCancel: RunEventHandler = (e) => {
-        if (e.runId !== runId) return;
-        cleanupAll();
-
-        ctx.finalize().then((result) => {
-          sendEvent('done', result);
-          reply.raw.end();
-        }).catch(() => {
-          sendEvent('done', {
-            sessionId: ctx.init.sessionId,
-            response: '',
-            files: [],
-            runId,
-            isNewSession: ctx.init.isNewSession,
-            cancelled: true,
-          });
-          reply.raw.end();
-        });
-      };
-
-      // Register all listeners and track them for cleanup
-      container.runManager.on('node-started', onNodeStarted);
-      container.runManager.on('node-completed', onNodeCompleted);
-      container.runManager.on('node-failed', onNodeFailed);
-      container.runManager.on('node-skipped', onNodeSkipped);
-      container.runManager.on('subagent-node', onSubAgentNode);
-      container.runManager.on('client-tool-call', onClientToolCall);
-      container.runManager.on('tool-call', onToolCall);
-      container.runManager.on('run-completed', onComplete);
-      container.runManager.on('run-failed', onFail);
-      container.runManager.on('run-cancelled', onCancel);
-
-      listeners.push(
-        { event: 'node-started', handler: onNodeStarted },
-        { event: 'node-completed', handler: onNodeCompleted },
-        { event: 'node-failed', handler: onNodeFailed },
-        { event: 'node-skipped', handler: onNodeSkipped },
-        { event: 'subagent-node', handler: onSubAgentNode },
-        { event: 'client-tool-call', handler: onClientToolCall },
-        { event: 'tool-call', handler: onToolCall },
-        { event: 'run-completed', handler: onComplete },
-        { event: 'run-failed', handler: onFail },
-        { event: 'run-cancelled', handler: onCancel }
-      );
-
+      const subscription = container.runEvents.subscribe(runId, 0, forward);
+      unsubscribe = subscription.unsubscribe;
+      subscription.replay.forEach(forward);
     }
     catch (error) {
-      cleanupAll();
       const err = error as Error & { code?: string; runId?: string };
-      sendEvent('error', {
+      sse.send('error', {
         code: err.code ?? 'INTERNAL_ERROR',
         message: err.message,
         runId: err.runId,
       });
-      reply.raw.end();
+      sse.end();
     }
   });
 

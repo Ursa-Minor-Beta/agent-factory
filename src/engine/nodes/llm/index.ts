@@ -64,7 +64,8 @@ Extract facts and call the update_session_notes tool.`;
         { order: 'desc', limit: maxMessages, roles: ['user', 'assistant'], fields: ['role', 'content', 'status'] }
       );
       // Failed/stopped turns are replayed as plain text so the model doesn't take them for its own answer
-      return messages.reverse().map((msg) => ({
+      // 'waiting' - the paused turn of the run being resumed, not a finished answer
+      return messages.reverse().filter((msg) => msg.status !== 'waiting').map((msg) => ({
         role: msg.role,
         content: msg.status === 'failed'
           ? `[previous turn failed: ${msg.content}]`

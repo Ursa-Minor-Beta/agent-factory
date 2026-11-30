@@ -1,0 +1,84 @@
+{
+  "name": "HITL Test - Refund Approval",
+  "description": "Test agent for human nodes: drafts a refund, waits for approval, then routes approve/reject. No LLM needed.",
+  "nodes": [
+    {
+      "id": "input",
+      "type": "input",
+      "data": {
+        "schema": {
+          "customer": { "type": "string", "required": true },
+          "amount": { "type": "number", "required": true }
+        }
+      }
+    },
+    {
+      "id": "draft",
+      "type": "js",
+      "data": {
+        "input": { "customer": "{{node:input.customer}}", "amount": "{{node:input.amount}}" },
+        "code": "return { text: `Refund ${input.amount} EUR to ${input.customer}`, amount: Number(input.amount) };"
+      }
+    },
+    {
+      "id": "audit",
+      "type": "js",
+      "data": {
+        "input": "{{node:input.customer}}",
+        "code": "return `audit logged for ${input} at ${new Date().toISOString()}`;"
+      }
+    },
+    {
+      "id": "approve",
+      "type": "human",
+      "data": {
+        "prompt": "Approve this refund?\n\n{{node:draft.output.text}}",
+        "choices": ["approve", "reject"]
+      }
+    },
+    {
+      "id": "route",
+      "type": "branch",
+      "data": {
+        "input": "{{node:approve.choice}}",
+        "branches": [
+          { "name": "approved", "condition": "input === 'approve'", "nodes": ["execute"] },
+          { "name": "rejected", "condition": "true", "nodes": ["notify"] }
+        ]
+      }
+    },
+    {
+      "id": "execute",
+      "type": "js",
+      "data": {
+        "input": { "draft": "{{node:draft.output}}", "note": "{{node:approve.data.note}}", "by": "{{node:approve.respondedBy}}" },
+        "code": "return `EXECUTED: ${input.draft.text} (approved by ${input.by}, note: ${input.note ?? '-'})`;"
+      }
+    },
+    {
+      "id": "notify",
+      "type": "js",
+      "data": {
+        "input": { "draft": "{{node:draft.output}}", "note": "{{node:approve.data.note}}" },
+        "code": "return `REJECTED: ${input.draft.text} (reason: ${input.note ?? '-'})`;"
+      }
+    },
+    {
+      "id": "merge",
+      "type": "js",
+      "data": {
+        "input": { "executed": "{{node:execute.output}}", "rejected": "{{node:notify.output}}" },
+        "code": "return input.executed ?? input.rejected;"
+      }
+    },
+    {
+      "id": "output",
+      "type": "output",
+      "data": {
+        "response": "{{node:merge.output}}",
+        "audit": "{{node:audit.output}}",
+        "decision": "{{node:approve.choice}}"
+      }
+    }
+  ]
+}

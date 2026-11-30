@@ -1,6 +1,6 @@
 import mongoose, { Schema, Document } from 'mongoose';
-import type { RunStatus, NodeState, RunTrigger } from '../../../../domain/entities/Run.js';
-import { RUN_TRIGGER_TYPES } from '../../../../domain/entities/Run.js';
+import type { RunStatus, NodeState, RunTrigger, HumanInputRequest } from '../../../../domain/entities/Run.js';
+import { RUN_TRIGGER_TYPES, RUN_STATUSES, NODE_STATUSES } from '../../../../domain/entities/Run.js';
 import type { RunUsage } from '../../../../engine/nodes/llm/types.js';
 import { NODE_TYPES } from '../../../../domain/entities/Agent.js';
 
@@ -24,6 +24,10 @@ export interface RunDocument extends Document {
   triggeredBy?: RunTrigger;
   // Cumulative LLM usage by provider, including all descendants
   usage?: RunUsage;
+  // Human nodes waiting for an answer (status 'waiting' only)
+  waitingFor?: HumanInputRequest[];
+  // Serialized RunCheckpoint of a waiting run - removed once the run finishes
+  checkpoint?: string;
 }
 
 const nodeStateSchema = new Schema(
@@ -35,7 +39,7 @@ const nodeStateSchema = new Schema(
     },
     status: {
       type: String,
-      enum: ['pending', 'running', 'completed', 'failed', 'skipped'],
+      enum: NODE_STATUSES,
       default: 'pending',
     },
     input: { type: Schema.Types.Mixed },
@@ -76,7 +80,7 @@ const runSchema = new Schema<RunDocument>(
     },
     status: {
       type: String,
-      enum: ['pending', 'running', 'completed', 'failed', 'cancelling', 'cancelled'],
+      enum: RUN_STATUSES,
       default: 'pending',
     },
     nodeStates: {
@@ -130,6 +134,16 @@ const runSchema = new Schema<RunDocument>(
     usage: {
       type: Schema.Types.Mixed,
       default: undefined,
+    },
+    waitingFor: {
+      type: Schema.Types.Mixed,
+      default: undefined,
+    },
+    // Not selected by default - only read when resuming
+    checkpoint: {
+      type: String,
+      default: undefined,
+      select: false,
     },
   },
   {

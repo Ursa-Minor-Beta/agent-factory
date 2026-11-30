@@ -5,5 +5,7 @@ export type {
   WorkerExecutionConfig,
   SessionContext,
   ChatMessageContext,
+  RunCheckpoint,
+  ResumeConfig,
 } from './messages.js';
 export { isParentMessage, isWorkerMessage } from './messages.js';

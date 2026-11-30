@@ -17,6 +17,7 @@ export const NODE_TYPES = [
   'memory-search',
   'memory-update',
   'memory-delete',
+  'human',
 ] as const;
 export type NodeType = (typeof NODE_TYPES)[number];
 

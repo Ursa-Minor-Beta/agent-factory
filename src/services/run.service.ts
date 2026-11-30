@@ -3,13 +3,19 @@ import type { IAgentRepository } from '../domain/interfaces/repositories/IAgentR
 import type { IProviderConfigRepository } from '../domain/interfaces/repositories/IProviderConfigRepository.js';
 import type { IUserSecretRepository } from '../domain/interfaces/repositories/IUserSecretRepository.js';
 import type { IUserVariableRepository } from '../domain/interfaces/repositories/IUserVariableRepository.js';
-import type { Run, RunTrigger } from '../domain/entities/Run.js';
-import { withCompletionResult, type RunManager } from '../engine/worker/index.js';
+import type { Run, RunTrigger, HumanInputResponse } from '../domain/entities/Run.js';
+import type { Agent } from '../domain/entities/Agent.js';
+import { withCompletionResult, type RunManager, type RunCheckpoint } from '../engine/worker/index.js';
 import { runRepoForAgent } from '../engine/minimal-run-repository.js';
 import { ProviderConfigService } from './provider-config.service.js';
 import { UserSecretService } from './user-secret.service.js';
 import { UserVariableService } from './user-variable.service.js';
-import { NotFoundError, ForbiddenError } from '../utils/errors.js';
+import { NotFoundError, ForbiddenError, ConflictError, ValidationError } from '../utils/errors.js';
+
+export interface HumanInputAnswer {
+  choice?: string;
+  data?: unknown;
+}
 
 export interface CancelResult {
   run: Run;
@@ -90,13 +96,6 @@ export class RunService {
       throw new ForbiddenError('Access denied');
     }
 
-    // Build provider config from stored defaults (workspace-scoped takes precedence)
-    const providers = await this.providerConfigService.buildExecutionConfig(userId, agent.workspaceId);
-
-    // Pre-resolve all user secrets for {{secret:KEY}} interpolation (workspace-scoped takes precedence)
-    const resolvedSecrets = await this.userSecretService.buildSecretsMap(userId, agent.workspaceId);
-    const resolvedVariables = await this.userVariableService.buildVariablesMap(userId, agent.workspaceId);
-
     // Create run record
     let run = await runRepoForAgent(agent, this.runRepo).create({
       agentId: agent.id,
@@ -114,11 +113,85 @@ export class RunService {
         agent,
         input,
         userId,
-        providers,
-        resolvedSecrets,
-        resolvedVariables,
+        ...(await this.resolveScope(userId, agent)),
       },
     };
+  }
+
+  /**
+   * Providers, secrets and variables for the agent's workspace (workspace-scoped takes precedence).
+   * Resolved on every start/resume - never stored in run checkpoints.
+   */
+  private async resolveScope(userId: string, agent: Agent) {
+    return {
+      // Build provider config from stored defaults
+      providers: await this.providerConfigService.buildExecutionConfig(userId, agent.workspaceId),
+      // Pre-resolve all user secrets for {{secret:KEY}} interpolation
+      resolvedSecrets: await this.userSecretService.buildSecretsMap(userId, agent.workspaceId),
+      resolvedVariables: await this.userVariableService.buildVariablesMap(userId, agent.workspaceId),
+    };
+  }
+
+  /**
+   * Answer a human node of a waiting run and resume the run from its checkpoint in a new worker.
+   * Returns the run as 'running'; its outcome is handled centrally (RunEventsService resolver).
+   */
+  async respondToHumanInput(
+    userId: string,
+    runId: string,
+    nodeId: string,
+    answer: HumanInputAnswer
+  ): Promise<Run> {
+    const run = await this.getById(userId, runId);
+    if (run.status !== 'waiting') {
+      throw new ConflictError(`Run is ${run.status}, not waiting for input`);
+    }
+    const request = run.waitingFor?.find((r) => r.nodeId === nodeId);
+    if (!request) {
+      throw new ConflictError(`Run is not waiting for input on node "${nodeId}"`);
+    }
+    if (request.choices && (answer.choice === undefined || !request.choices.includes(answer.choice))) {
+      throw new ValidationError(`choice must be one of: ${request.choices.join(', ')}`);
+    }
+
+    const serialized = await this.runRepo.getCheckpoint(runId);
+    if (!serialized) {
+      throw new Error('Waiting run has no checkpoint');
+    }
+    const checkpoint = JSON.parse(serialized) as RunCheckpoint;
+    const scope = await this.resolveScope(checkpoint.userId, checkpoint.agent);
+
+    // Compare-and-set waiting -> running: of concurrent answers and cancels only one wins.
+    // A cancel landing between the claim and the worker start is caught by the worker's startup check
+    if (!await this.runRepo.claimWaiting(runId, nodeId)) {
+      const current = await this.runRepo.findById(runId);
+      throw new ConflictError(`Run is ${current?.status ?? 'unknown'}, not waiting for input on node "${nodeId}"`);
+    }
+
+    const response: HumanInputResponse = {
+      choice: answer.choice ?? null,
+      data: answer.data ?? null,
+      respondedBy: userId,
+      respondedAt: new Date().toISOString(),
+    };
+
+    try {
+      await this.runManager.startRun(runId, {
+        agent: checkpoint.agent,
+        input: checkpoint.input,
+        userId: checkpoint.userId,
+        ...scope,
+        sessionContext: checkpoint.sessionContext,
+        maxParallelNodes: checkpoint.maxParallelNodes,
+        resume: { checkpoint, humanResponses: { [nodeId]: response } },
+      });
+    }
+    catch (error) {
+      await this.runRepo.fail(runId, error instanceof Error ? error.message : String(error));
+      throw error;
+    }
+
+    return (await this.runRepo.findById(runId))!;
   }
 
   /**
@@ -130,14 +203,16 @@ export class RunService {
     const run = await this.getById(userId, runId);
 
     // Check if run can be cancelled
-    if (run.status !== 'pending' && run.status !== 'running') {
+    if (run.status !== 'pending' && run.status !== 'running' && run.status !== 'waiting') {
       throw new Error(`Cannot cancel run with status '${run.status}'`);
     }
 
     // Cancel via RunManager (handles both in-memory and DB-only cases)
     const { cancelled, cancelledChildRunIds } = await this.runManager.cancelRun(runId);
     if (!cancelled) {
-      throw new Error('Failed to cancel run');
+      // Lost the compare-and-set: the run finished (or was answered and finished) meanwhile
+      const current = await this.runRepo.findById(runId);
+      throw new Error(`Cannot cancel run with status '${current?.status ?? 'unknown'}'`);
     }
 
     // Return updated run

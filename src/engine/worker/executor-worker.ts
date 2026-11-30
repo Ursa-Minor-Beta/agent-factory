@@ -4,7 +4,7 @@
  */
 import mongoose from 'mongoose';
 import type { ParentMessage, WorkerMessage, WorkerExecutionConfig } from './messages.js';
-import { WorkerExecutor } from './worker-executor.js';
+import { WorkerExecutor, type WorkerExecutorOptions } from './worker-executor.js';
 import type { ClientToolCall } from '../nodes/base.js';
 import { config as appConfig } from '../../config/index.js';
 import { MongoRunRepository } from '../../infrastructure/database/mongodb/repositories/MongoRunRepository.js';
@@ -137,30 +137,30 @@ async function executeRun(config: WorkerExecutionConfig): Promise<void> {
       }
       : undefined;
 
-    // Execute workflow
-    const result = await currentExecutor.execute(
-      config.runId,
-      config.agent,
-      config.input,
-      config.userId,
-      {
-        providers: config.providers,
-        resolvedSecrets: config.resolvedSecrets,
-        resolvedVariables: config.resolvedVariables,
-        // Sub-agents in another workspace get that workspace's secrets/variables (workspace-scoped takes precedence)
-        resolveScope: async (userId, workspaceId) => ({
-          secrets: await userSecretService.buildSecretsMap(userId, workspaceId),
-          variables: await userVariableService.buildVariablesMap(userId, workspaceId),
-        }),
-        sessionContext,
-        maxParallelNodes: config.maxParallelNodes,
-        clientTools: config.clientTools,
-        requestClientTool: config.clientTools?.length ? requestClientTool : undefined,
-      }
-    );
+    // Execute workflow (or continue it from the checkpoint of a waiting run)
+    const executorOptions: WorkerExecutorOptions = {
+      providers: config.providers,
+      resolvedSecrets: config.resolvedSecrets,
+      resolvedVariables: config.resolvedVariables,
+      // Sub-agents in another workspace get that workspace's secrets/variables (workspace-scoped takes precedence)
+      resolveScope: async (userId, workspaceId) => ({
+        secrets: await userSecretService.buildSecretsMap(userId, workspaceId),
+        variables: await userVariableService.buildVariablesMap(userId, workspaceId),
+      }),
+      sessionContext,
+      maxParallelNodes: config.maxParallelNodes,
+      clientTools: config.clientTools,
+      requestClientTool: config.clientTools?.length ? requestClientTool : undefined,
+    };
+    const result = config.resume
+      ? await currentExecutor.resume(config.runId, config.resume, executorOptions)
+      : await currentExecutor.execute(config.runId, config.agent, config.input, config.userId, executorOptions);
 
     if (shouldStop || result.status === 'cancelled') {
       sendMessage({ type: 'cancelled' });
+    }
+    else if (result.status === 'waiting') {
+      sendMessage({ type: 'waiting', waitingFor: result.waitingFor ?? [] });
     }
     else if (result.status === 'completed') {
       sendMessage({ type: 'completed', output: result.output, files: result.files });

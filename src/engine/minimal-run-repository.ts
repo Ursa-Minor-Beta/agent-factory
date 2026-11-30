@@ -1,5 +1,5 @@
 import type { Agent } from '../domain/entities/Agent.js';
-import type { Run, CreateRunDTO, RunStatus, NodeState } from '../domain/entities/Run.js';
+import type { Run, CreateRunDTO, RunStatus, NodeState, HumanInputRequest } from '../domain/entities/Run.js';
 import type {
   IRunRepository,
   RunQueryOptions,
@@ -14,7 +14,8 @@ const REDACTED_ERROR = 'error';
 /**
  * Run repository decorator for agents with `settings.minimalRunLogging`.
  * Persists only statuses/timestamps/usage: no input, output, node state, files or error details.
- * Errors are stored as 'error'. Executors pass it down as `runRepo`, so child runs inherit it.
+ * Errors are stored as 'error'. Waiting runs still store their checkpoint (needed to resume),
+ * it is removed when the run finishes. Executors pass it down as `runRepo`, so child runs inherit it.
  */
 export class MinimalRunRepository implements IRunRepository {
   constructor(private inner: IRunRepository) {}
@@ -47,6 +48,18 @@ export class MinimalRunRepository implements IRunRepository {
 
   fail(id: string): Promise<Run | null> {
     return this.inner.fail(id, REDACTED_ERROR);
+  }
+
+  suspend(id: string, waitingFor: HumanInputRequest[], checkpoint: string): Promise<Run | null> {
+    return this.inner.suspend(id, waitingFor, checkpoint);
+  }
+
+  getCheckpoint(id: string): Promise<string | null> {
+    return this.inner.getCheckpoint(id);
+  }
+
+  claimWaiting(id: string, nodeId: string): Promise<boolean> {
+    return this.inner.claimWaiting(id, nodeId);
   }
 
   findById(id: string): Promise<Run | null> {

@@ -6,25 +6,34 @@ export interface ScheduleOptions {
   /** Checked before starting nodes and after each node finishes */
   shouldStop?: () => boolean;
   maxParallel?: number;
+  /** Nodes already finished in an earlier execution of the run (resume) - never started again */
+  finished?: Iterable<string>;
 }
+
+/** Returned by runNode when the node waits for outside input (human node) */
+export const NODE_SUSPENDED = Symbol('node-suspended');
 
 export type ScheduleResult =
   | { status: 'completed' }
   | { status: 'failed'; error: string }
-  | { status: 'cancelled' };
+  | { status: 'cancelled' }
+  | { status: 'suspended'; nodeIds: string[] };
 
 /**
  * Run nodes concurrently as soon as all their dependencies are finished.
  * Dependencies are template refs + branch edges. Output nodes wait for every other node.
  * After the first failure (or a stop request) no new nodes are started;
  * in-flight nodes finish and the first error (or cancellation) is returned.
+ * A suspended node (human node waiting for input) never finishes: its dependents stay pending
+ * while independent nodes keep running; once nothing else can start the run is suspended.
  *
- * @param runNode executes a node, resolves to an error message on failure or null on success/skip
+ * @param runNode executes a node, resolves to an error message on failure, null on success/skip
+ *                or NODE_SUSPENDED when the node waits for outside input
  */
 export async function runNodesConcurrently(
   nodes: WorkflowNode[],
   executionOrder: string[],
-  runNode: (nodeId: string) => Promise<string | null>,
+  runNode: (nodeId: string) => Promise<string | null | typeof NODE_SUSPENDED>,
   options: ScheduleOptions = {}
 ): Promise<ScheduleResult> {
   const maxParallel = Math.max(1, options.maxParallel ?? config.engine.defaultParallelNodes);
@@ -39,9 +48,10 @@ export async function runNodesConcurrently(
     }
   }
 
-  const pending = [...executionOrder];
-  const finished = new Set<string>();
-  const running = new Map<string, Promise<{ nodeId: string; error: string | null }>>();
+  const finished = new Set<string>(options.finished);
+  const pending = executionOrder.filter((id) => !finished.has(id));
+  const suspended: string[] = [];
+  const running = new Map<string, Promise<{ nodeId: string; error: string | null | typeof NODE_SUSPENDED }>>();
   let firstError: string | null = null;
   let cancelled = false;
 
@@ -76,6 +86,10 @@ export async function runNodesConcurrently(
 
     const { nodeId, error } = await Promise.race(running.values());
     running.delete(nodeId);
+    if (error === NODE_SUSPENDED) {
+      suspended.push(nodeId);
+      continue;
+    }
     finished.add(nodeId);
     if (error !== null && firstError === null) {
       firstError = error;
@@ -84,5 +98,6 @@ export async function runNodesConcurrently(
 
   if (firstError !== null) return { status: 'failed', error: firstError };
   if (cancelled || shouldStop()) return { status: 'cancelled' };
+  if (suspended.length > 0) return { status: 'suspended', nodeIds: suspended };
   return { status: 'completed' };
 }

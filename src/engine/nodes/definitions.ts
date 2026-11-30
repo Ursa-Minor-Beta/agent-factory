@@ -10,6 +10,7 @@ import { MEMORY_STORE_NODE_DEFINITION } from './memory/store.definition.js';
 import { MEMORY_SEARCH_NODE_DEFINITION } from './memory/search.definition.js';
 import { MEMORY_UPDATE_NODE_DEFINITION } from './memory/update.definition.js';
 import { MEMORY_DELETE_NODE_DEFINITION } from './memory/delete.definition.js';
+import { HUMAN_NODE_DEFINITION } from './human.definition.js';
 
 export * from './definition.types.js';
 
@@ -28,6 +29,7 @@ const NODE_DEFINITIONS_RAW: NodeDefinitionRaw[] = [
   MEMORY_SEARCH_NODE_DEFINITION,
   MEMORY_UPDATE_NODE_DEFINITION,
   MEMORY_DELETE_NODE_DEFINITION,
+  HUMAN_NODE_DEFINITION,
 ];
 
 export const NODE_DEFINITIONS: NodeDefinition[] = NODE_DEFINITIONS_RAW.map( n => {

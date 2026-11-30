@@ -1,8 +1,53 @@
 import type { RunUsage } from '../../engine/nodes/llm/types.js';
 import type { NodeType } from './Agent.js';
 
-export type RunStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelling' | 'cancelled';
-export type NodeStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
+export type RunStatus = 'pending' | 'running' | 'waiting' | 'completed' | 'failed' | 'cancelling' | 'cancelled';
+export type NodeStatus = 'pending' | 'running' | 'waiting' | 'completed' | 'failed' | 'skipped';
+
+export const RUN_STATUSES = ['pending', 'running', 'waiting', 'completed', 'failed', 'cancelling', 'cancelled'] as const satisfies readonly RunStatus[];
+export const NODE_STATUSES = ['pending', 'running', 'waiting', 'completed', 'failed', 'skipped'] as const satisfies readonly NodeStatus[];
+
+/**
+ * Run lifecycle: target status -> statuses it may be reached from.
+ * Repositories apply every status change as compare-and-set against this table, so concurrent
+ * writers (worker finishing, cancel, human answer) can't overwrite each other - the loser's write
+ * is rejected (returns null) and it must re-read the run. Terminal statuses are never left.
+ *
+ *   pending -> running -> completed | failed
+ *                 |  ^ (answer)
+ *                 v  |
+ *               waiting
+ *   pending | running | waiting | cancelling -> cancelled;  running -> cancelling (worker being stopped)
+ */
+export const RUN_STATUS_TRANSITIONS: Record<RunStatus, readonly RunStatus[]> = {
+  pending: [],
+  running: ['pending', 'waiting'],
+  waiting: ['running'],
+  completed: ['running'],
+  failed: ['pending', 'running', 'waiting'],
+  cancelling: ['running'],
+  cancelled: ['pending', 'running', 'waiting', 'cancelling'],
+};
+
+export const isFinishedRunStatus = (status: RunStatus): boolean =>
+  status === 'completed' || status === 'failed' || status === 'cancelled';
+
+/** A human node waiting for an answer (run status 'waiting') */
+export interface HumanInputRequest {
+  nodeId: string;
+  prompt: string;
+  /** Allowed answers - when set, the response must pick one of them */
+  choices?: string[];
+  requestedAt: Date;
+}
+
+/** Answer to a human node, becomes the node's output */
+export interface HumanInputResponse {
+  choice: string | null;
+  data: unknown;
+  respondedBy: string;
+  respondedAt: string; // ISO date - crosses the worker IPC boundary
+}
 
 export interface NodeErrorDetails {
   message: string;
@@ -78,6 +123,8 @@ export interface Run {
   childRunIds?: string[];
   // Cumulative LLM usage by provider, including all descendants
   usage?: RunUsage;
+  // Human nodes waiting for an answer (status 'waiting' only)
+  waitingFor?: HumanInputRequest[];
 }
 
 /**
@@ -102,6 +149,8 @@ export interface RunSummary {
   childRunIds?: string[];
   // Cumulative LLM usage by provider, including all descendants
   usage?: RunUsage;
+  // Human nodes waiting for an answer (status 'waiting' only)
+  waitingFor?: HumanInputRequest[];
 }
 
 export interface CreateRunDTO {

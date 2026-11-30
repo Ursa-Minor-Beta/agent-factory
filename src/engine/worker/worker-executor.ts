@@ -6,7 +6,7 @@
  * - Works with pre-created run record
  */
 import type { Agent } from '../../domain/entities/Agent.js';
-import type { NodeState, NodeErrorDetails } from '../../domain/entities/Run.js';
+import type { NodeState, NodeErrorDetails, HumanInputRequest, HumanInputResponse } from '../../domain/entities/Run.js';
 import type { LLMProvider, TokenUsage } from '../nodes/llm/types.js';
 import type { IRunRepository } from '../../domain/interfaces/repositories/IRunRepository.js';
 import type { IFileRepository } from '../../domain/interfaces/repositories/IFileRepository.js';
@@ -16,10 +16,12 @@ import type { IMemorySchemaRepository } from '../../domain/interfaces/repositori
 import type { IMemoryStoreRepository } from '../../domain/interfaces/repositories/IMemoryStoreRepository.js';
 import { ExecutionContext } from '../context.js';
 import { topologicalSort, validateWorkflow, extractRequiredOutputPaths, extractTemplateDependencies, extractBranchTargets } from '../graph.js';
-import { runNodesConcurrently } from '../scheduler.js';
+import { runNodesConcurrently, NODE_SUSPENDED } from '../scheduler.js';
 import { getNode, type ProviderConfig, type ExecutionOptions } from '../nodes/index.js';
 import type { SubAgentNodeEvent, ClientToolCall, ToolCallEvent, ResolvedScope } from '../nodes/base.js';
 import type { ClientToolDefinition } from '../tools/types.js';
+import type { RunCheckpoint, ResumeConfig } from './messages.js';
+import { HumanInputRequired } from '../nodes/human.js';
 import { NodeExecutionError } from '../../utils/errors.js';
 import { stripBase64ForStorage } from '../../utils/file-extractor.js';
 import { substituteVariables } from '../nodes/interpolate.js';
@@ -105,15 +107,21 @@ export interface WorkerExecutorOptions {
   /** Tools executed by the client (UI) - top-level run only */
   clientTools?: ClientToolDefinition[];
   requestClientTool?: (call: ClientToolCall) => Promise<unknown>;
+  /** Answers to human nodes by nodeId (resume only) */
+  humanResponses?: Record<string, HumanInputResponse>;
 }
 
 export interface WorkerExecutionResult {
   output: Record<string, unknown>;
-  status: 'completed' | 'failed' | 'cancelled';
+  status: 'completed' | 'failed' | 'cancelled' | 'waiting';
   error?: string;
+  /** Human nodes the run is paused on (status 'waiting') */
+  waitingFor?: HumanInputRequest[];
   /** File references created during execution (for output nodes with file data) */
   files?: string[];
 }
+
+const CANCELLED_RESULT: WorkerExecutionResult = { output: {}, status: 'cancelled' };
 
 export class WorkerExecutor {
   private stopRequested = false;
@@ -164,6 +172,9 @@ export class WorkerExecutor {
     }
 
     this.runRepo = runRepoForAgent(agent, this.runRepo);
+    if (!await this.isStillRunning(runId)) {
+      return CANCELLED_RESULT;
+    }
 
     // Initialize node states
     for (const node of agent.nodes) {
@@ -182,6 +193,34 @@ export class WorkerExecutor {
   }
 
   /**
+   * Continue a run paused on human nodes from its checkpoint (run already claimed as 'running')
+   */
+  async resume(runId: string, resume: ResumeConfig, options: WorkerExecutorOptions): Promise<WorkerExecutionResult> {
+    const { checkpoint } = resume;
+    this.runRepo = runRepoForAgent(checkpoint.agent, this.runRepo);
+    if (!await this.isStillRunning(runId)) {
+      return CANCELLED_RESULT;
+    }
+    return this.executeWorkflow(
+      checkpoint.agent,
+      checkpoint.input,
+      checkpoint.userId,
+      runId,
+      { ...options, humanResponses: resume.humanResponses },
+      checkpoint
+    );
+  }
+
+  /**
+   * The run may have been cancelled between being marked 'running' and this worker starting
+   * (e.g. cancel right after a human answer claimed it) - then no node must run
+   */
+  private async isStillRunning(runId: string): Promise<boolean> {
+    const run = await this.runRepo.findById(runId);
+    return run?.status === 'running';
+  }
+
+  /**
    * Core workflow execution logic
    */
   private async executeWorkflow(
@@ -189,13 +228,19 @@ export class WorkerExecutor {
     input: Record<string, unknown>,
     userId: string,
     runId: string,
-    options: WorkerExecutorOptions
+    options: WorkerExecutorOptions,
+    checkpoint?: RunCheckpoint
   ): Promise<WorkerExecutionResult> {
-    const context = new ExecutionContext();
+    const context = checkpoint ? ExecutionContext.fromSnapshot(checkpoint.context) : new ExecutionContext();
     const executionOrder = topologicalSort(agent.nodes);
     // Tracked in memory - run records may not store node outputs/files (minimal run logging)
-    const outputNodeStates: Record<string, NodeState> = {};
-    const allFiles: string[] = [];
+    const outputNodeStates: Record<string, NodeState> = { ...checkpoint?.outputNodeStates };
+    const allFiles: string[] = [...(checkpoint?.files ?? [])];
+    // Completed/skipped nodes and pending human nodes - for the checkpoint if the run pauses
+    const finishedNodeIds = new Set<string>(checkpoint?.finishedNodeIds);
+    const waitingFor: HumanInputRequest[] = [];
+    // Latest session notes - a resumed run must not start from stale notes
+    let sessionNotes = options.sessionContext?.notes;
 
     // Build execution options
     const execOptions: ExecutionOptions = {
@@ -218,17 +263,21 @@ export class WorkerExecutor {
       callStack: new Set([agent.id]), // Initialize call stack with current agent
       sessionId: options.sessionContext?.sessionId,
       messages: options.sessionContext?.messages,
-      sessionNotes: options.sessionContext?.notes,
-      onSessionNotesUpdate: options.sessionContext?.onNotesUpdate,
+      sessionNotes,
+      onSessionNotesUpdate: async (notes) => {
+        sessionNotes = notes;
+        await options.sessionContext?.onNotesUpdate?.(notes);
+      },
       maxNotesLength: options.sessionContext?.maxNotesLength,
       onSubAgentNodeEvent: this.callbacks.onSubAgentNodeEvent,
       onToolCallEvent: this.callbacks.onToolCallEvent,
       clientTools: options.clientTools,
       requestClientTool: options.requestClientTool,
+      humanResponses: options.humanResponses,
     };
 
-    // Returns error message if the node failed, null otherwise
-    const runNode = async (nodeId: string): Promise<string | null> => {
+    // Returns error message if the node failed, NODE_SUSPENDED if it waits for a human, null otherwise
+    const runNode = async (nodeId: string): Promise<string | null | typeof NODE_SUSPENDED> => {
       const rawNode = agent.nodes.find((n) => n.id === nodeId);
       if (!rawNode) return null;
 
@@ -259,6 +308,7 @@ export class WorkerExecutor {
             startedAt: new Date(),
             completedAt: new Date(),
           });
+          finishedNodeIds.add(nodeId);
           return null;
         }
       }
@@ -329,9 +379,25 @@ export class WorkerExecutor {
           }
         }
 
+        finishedNodeIds.add(nodeId);
         this.callbacks.onNodeCompleted(nodeId, node.type, nodeState);
       }
       catch (error) {
+        if (error instanceof HumanInputRequired) {
+          const request: HumanInputRequest = {
+            nodeId,
+            prompt: error.prompt,
+            ...(error.choices && { choices: error.choices }),
+            requestedAt: new Date(),
+          };
+          waitingFor.push(request);
+          await this.runRepo.updateNodeState(runId, nodeId, {
+            status: 'waiting',
+            output: { prompt: request.prompt, choices: request.choices },
+          });
+          return NODE_SUSPENDED;
+        }
+
         const errorMessage = error instanceof Error ? error.message : String(error);
 
         // Build error details
@@ -378,9 +444,34 @@ export class WorkerExecutor {
         await this.runRepo.updateStatus(runId, 'cancelled');
         return { output: {}, status: 'cancelled' };
       }
+      // Final status writes are compare-and-set: rejected when the run was cancelled meanwhile
       if (scheduled.status === 'failed') {
-        await this.runRepo.fail(runId, scheduled.error);
+        if (!await this.runRepo.fail(runId, scheduled.error)) return CANCELLED_RESULT;
         return { output: {}, status: 'failed', error: scheduled.error };
+      }
+      if (scheduled.status === 'suspended') {
+        const sessionContext = options.sessionContext;
+        const nextCheckpoint: RunCheckpoint = {
+          version: 1,
+          agent,
+          input,
+          userId,
+          context: context.toSnapshot(),
+          finishedNodeIds: [...finishedNodeIds],
+          outputNodeStates,
+          files: allFiles,
+          sessionContext: sessionContext && {
+            sessionId: sessionContext.sessionId,
+            messages: sessionContext.messages,
+            notes: sessionNotes,
+            maxNotesLength: sessionContext.maxNotesLength,
+          },
+          maxParallelNodes: options.maxParallelNodes,
+        };
+        if (!await this.runRepo.suspend(runId, waitingFor, JSON.stringify(safeClone(nextCheckpoint)))) {
+          return CANCELLED_RESULT;
+        }
+        return { output: {}, status: 'waiting', waitingFor };
       }
 
       // Get output from output nodes
@@ -398,7 +489,9 @@ export class WorkerExecutor {
         }
       }
 
-      await this.runRepo.complete(runId, output, allFiles.length > 0 ? allFiles : undefined);
+      if (!await this.runRepo.complete(runId, output, allFiles.length > 0 ? allFiles : undefined)) {
+        return CANCELLED_RESULT;
+      }
       // Minimal run logging stores no output - return resolved values to the caller instead of nodeRefs
       return {
         output: this.runRepo instanceof MinimalRunRepository ? resolvedOutput : output,
@@ -408,7 +501,7 @@ export class WorkerExecutor {
     }
     catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
-      await this.runRepo.fail(runId, errorMessage);
+      if (!await this.runRepo.fail(runId, errorMessage)) return CANCELLED_RESULT;
       return { output: {}, status: 'failed', error: errorMessage };
     }
   }

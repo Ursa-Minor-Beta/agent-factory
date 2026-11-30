@@ -167,4 +167,37 @@ export class ExecutionContext {
   getAllInputs(_nodeId: string): Record<string, unknown> {
     return {};
   }
+
+  /**
+   * JSON-serializable copy of the context (for pausing a run on human nodes)
+   */
+  toSnapshot(): ExecutionContextSnapshot {
+    return {
+      outputs: Object.fromEntries([...this.outputs].map(([nodeId, handles]) => [nodeId, Object.fromEntries(handles)])),
+      branchControls: Object.fromEntries(this.branchControls),
+      skippedNodes: [...this.skippedNodes],
+      activeBranchPathNodes: [...this.activeBranchPathNodes],
+      tempFiles: Object.fromEntries(this.tempFiles),
+    };
+  }
+
+  static fromSnapshot(snapshot: ExecutionContextSnapshot): ExecutionContext {
+    const context = new ExecutionContext();
+    for (const [nodeId, handles] of Object.entries(snapshot.outputs)) {
+      context.outputs.set(nodeId, new Map(Object.entries(handles)));
+    }
+    context.branchControls = new Map(Object.entries(snapshot.branchControls));
+    context.skippedNodes = new Set(snapshot.skippedNodes);
+    context.activeBranchPathNodes = new Set(snapshot.activeBranchPathNodes);
+    context.tempFiles = new Map(Object.entries(snapshot.tempFiles));
+    return context;
+  }
+}
+
+export interface ExecutionContextSnapshot {
+  outputs: Record<string, Record<string, unknown>>;
+  branchControls: Record<string, BranchControl>;
+  skippedNodes: string[];
+  activeBranchPathNodes: string[];
+  tempFiles: Record<string, TempFile>;
 }

@@ -10,6 +10,7 @@ import type { IMemoryStoreRepository } from '../../domain/interfaces/repositorie
 import type { ClientToolDefinition } from '../tools/types.js';
 import type { AgentScheduleService } from '../../services/agent-schedule.service.js';
 import type { WebhookService } from '../../services/webhook.service.js';
+import type { HumanInputResponse } from '../../domain/entities/Run.js';
 
 export interface NodeExecutionResult {
   outputs: Record<string, unknown>;
@@ -117,6 +118,8 @@ export interface ExecutionOptions {
   // Client tools - top-level run only, never passed to sub-agents
   clientTools?: ClientToolDefinition[];
   requestClientTool?: (call: ClientToolCall) => Promise<unknown>; // Resolves with the client's result
+  // Answers to human nodes by nodeId - top-level run only (set when resuming a waiting run)
+  humanResponses?: Record<string, HumanInputResponse>;
 }
 
 export abstract class BaseNode {

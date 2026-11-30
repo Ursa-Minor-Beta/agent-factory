@@ -1,9 +1,11 @@
 import { FastifyInstance } from 'fastify';
-import { RunService } from '../services/run.service.js';
+import { RunService, type HumanInputAnswer } from '../services/run.service.js';
+import { isFinalRunEvent, type RunStreamEvent } from '../services/run-events.service.js';
+import { openSse } from '../utils/sse.js';
 import { container } from '../config/container.js';
 import { requireAuth } from '../middleware/auth.js';
 import type { RunStatus, RunTriggerType } from '../domain/entities/Run.js';
-import { RUN_TRIGGER_TYPES } from '../domain/entities/Run.js';
+import { RUN_TRIGGER_TYPES, RUN_STATUSES, NODE_STATUSES } from '../domain/entities/Run.js';
 import { NODE_TYPES } from '../domain/entities/Agent.js';
 
 // Schemas
@@ -32,7 +34,7 @@ const nodeStateSchema = {
         name: { type: 'string' },
       },
     },
-    status: { type: 'string', enum: ['pending', 'running', 'completed', 'failed', 'skipped'] },
+    status: { type: 'string', enum: [...NODE_STATUSES] },
     input: {},
     output: {},
     state: {},
@@ -72,6 +74,20 @@ const usageSchema = {
   },
 };
 
+// Human nodes a 'waiting' run is paused on
+const waitingForSchema = {
+  type: 'array',
+  items: {
+    type: 'object',
+    properties: {
+      nodeId: { type: 'string' },
+      prompt: { type: 'string' },
+      choices: { type: 'array', items: { type: 'string' } },
+      requestedAt: { type: 'string', format: 'date-time' },
+    },
+  },
+};
+
 // Lightweight schema for list views (no input, output, nodeStates)
 const runSummarySchema: Record<string, unknown> = {
   type: 'object',
@@ -80,7 +96,7 @@ const runSummarySchema: Record<string, unknown> = {
     agentId: { type: 'string' },
     agentName: { type: 'string' },
     userId: { type: 'string' },
-    status: { type: 'string', enum: ['pending', 'running', 'completed', 'failed', 'cancelling', 'cancelled'] },
+    status: { type: 'string', enum: [...RUN_STATUSES] },
     serviceStatus: { type: 'string', enum: ['active', 'inactive'], description: 'Real-time process status from RunManager' },
     error: { type: 'string', nullable: true },
     startedAt: { type: 'string', format: 'date-time' },
@@ -90,6 +106,7 @@ const runSummarySchema: Record<string, unknown> = {
     triggeredBy: triggeredBySchema,
     childRunIds: { type: 'array', items: { type: 'string' } },
     usage: usageSchema,
+    waitingFor: waitingForSchema,
   },
 };
 
@@ -102,7 +119,7 @@ const runSchema: Record<string, unknown> = {
     userId: { type: 'string' },
     input: { type: 'object', additionalProperties: true },
     output: { type: 'object', additionalProperties: true, nullable: true },
-    status: { type: 'string', enum: ['pending', 'running', 'completed', 'failed', 'cancelling', 'cancelled'] },
+    status: { type: 'string', enum: [...RUN_STATUSES] },
     nodeStates: { type: 'object', additionalProperties: nodeStateSchema },
     error: { type: 'string', nullable: true },
     startedAt: { type: 'string', format: 'date-time' },
@@ -113,6 +130,7 @@ const runSchema: Record<string, unknown> = {
     childRuns: { type: 'array' }, // Recursive reference handled by Fastify
     childRunIds: { type: 'array', items: { type: 'string' } },
     usage: usageSchema,
+    waitingFor: waitingForSchema,
   },
 };
 
@@ -125,6 +143,7 @@ export async function runRoutes(app: FastifyInstance) {
     container.userSecretRepository,
     container.userVariableRepository
   );
+
 
   // Get run by ID
   app.get('/api/runs/:id', {
@@ -227,6 +246,118 @@ export async function runRoutes(app: FastifyInstance) {
     return reply.send({ success: true });
   });
 
+  // Answer a human node of a waiting run - resumes the run from its checkpoint
+  app.post('/api/runs/:id/human-input/:nodeId', {
+    schema: {
+      tags: ['runs'],
+      summary: 'Answer a human node',
+      description: 'Answer a human node of a run with status "waiting" (see run.waitingFor). The run resumes in the background; poll GET /api/runs/:id for the result. If other human nodes are still unanswered the run pauses again.',
+      security: [{ bearerAuth: [] }, { apiKey: [] }],
+      params: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', description: 'Run ID' },
+          nodeId: { type: 'string', description: 'Human node ID from run.waitingFor' },
+        },
+      },
+      body: {
+        type: 'object',
+        properties: {
+          choice: { type: 'string', description: 'One of the node choices (required when the node has choices)' },
+          data: { description: 'Free-form answer data (any JSON value), available as {{node:<nodeId>.data}}' },
+        },
+      },
+      response: {
+        202: {
+          type: 'object',
+          properties: {
+            success: { type: 'boolean' },
+            data: runSchema,
+          },
+        },
+        400: errorSchema,
+        401: errorSchema,
+        403: errorSchema,
+        404: errorSchema,
+        409: errorSchema,
+      },
+    },
+    preHandler: requireAuth,
+  }, async (request, reply) => {
+    const { userId } = request.user as { userId: string };
+    const { id: runId, nodeId } = request.params as { id: string; nodeId: string };
+    const answer = (request.body ?? {}) as HumanInputAnswer;
+
+    // The outcome (event stream, chat message) is handled centrally - see createRunOutcomeResolver
+    const run = await runService.respondToHumanInput(userId, runId, nodeId, answer);
+
+    return reply.status(202).send({ success: true, data: run });
+  });
+
+  // Follow a run: SSE stream of its events, across human-node pauses
+  app.get('/api/runs/:id/events', {
+    schema: {
+      tags: ['runs'],
+      summary: 'Stream run events (SSE)',
+      description: [
+        'Server-sent events of a run: status, subagent-status, tool-call, client-tool-call, waiting, done, error.',
+        'Events carry ids - reconnect with the Last-Event-ID header (or ?after=<id>) to receive only missed events.',
+        '"waiting" means the run paused on human nodes: the stream stays open and continues once they are answered (POST /api/runs/:id/human-input/:nodeId).',
+        'The stream ends after "done" or "error". Subscribing to a finished run returns its final event right away.',
+      ].join(' '),
+      security: [{ bearerAuth: [] }, { apiKey: [] }],
+      params: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+        },
+      },
+      querystring: {
+        type: 'object',
+        properties: {
+          after: { type: 'integer', minimum: 0, description: 'Only events with a greater id (alternative to Last-Event-ID)' },
+        },
+      },
+    },
+    preHandler: requireAuth,
+  }, async (request, reply) => {
+    const { userId } = request.user as { userId: string };
+    const { id: runId } = request.params as { id: string };
+    const { after } = request.query as { after?: number };
+    const lastEventId = parseInt(String(request.headers['last-event-id'] ?? after ?? '0'), 10) || 0;
+
+    // Ownership check before switching to SSE (errors are still plain JSON here)
+    await runService.getById(userId, runId);
+
+    let unsubscribe = () => {};
+    const sse = openSse(request, reply, () => unsubscribe());
+
+    let lastEvent: string | undefined;
+    const forward = (e: RunStreamEvent) => {
+      lastEvent = e.event;
+      sse.send(e.event, e.data, e.id);
+      if (isFinalRunEvent(e.event)) sse.end();
+    };
+    const subscription = container.runEvents.subscribe(runId, lastEventId, forward);
+    unsubscribe = subscription.unsubscribe;
+    subscription.replay.forEach(forward);
+    if (lastEvent && isFinalRunEvent(lastEvent)) return;
+
+    // Events no longer buffered (finished long ago, server restarted): report the stored state
+    const run = await runService.getById(userId, runId);
+    if (!container.runManager.isRunActive(runId) && lastEvent === undefined) {
+      if (run.status === 'waiting') {
+        sse.send('waiting', { runId, waiting: run.waitingFor ?? [] });
+      }
+      else if (run.status === 'failed') {
+        forward({ id: 0, event: 'error', data: { code: 'AGENT_EXECUTION_ERROR', message: run.error, runId } });
+      }
+      else if (run.status === 'completed' || run.status === 'cancelled') {
+        forward({ id: 0, event: 'done', data: { runId, status: run.status } });
+      }
+    }
+  });
+
   // List executions - users see their own, admins see all with optional filter
   app.get('/api/executions', {
     schema: {
@@ -240,7 +371,7 @@ export async function runRoutes(app: FastifyInstance) {
           userId: { type: 'string', description: 'Filter by user ID (admin only)' },
           agentId: { type: 'string', description: 'Filter by agent ID' },
           sessionId: { type: 'string', description: 'Filter by session ID' },
-          status: { type: 'string', enum: ['pending', 'running', 'completed', 'failed', 'cancelling', 'cancelled'], description: 'Filter by status' },
+          status: { type: 'string', enum: [...RUN_STATUSES], description: 'Filter by status' },
           triggerType: { type: 'string', enum: [...RUN_TRIGGER_TYPES], description: 'Filter by what started the run' },
           scheduleId: { type: 'string', description: 'Filter by schedule ID (scheduled runs)' },
           startedAfter: { type: 'string', format: 'date-time', description: 'Filter by started date (after)' },

@@ -123,17 +123,17 @@ export class WorkflowExecutor {
       const result = await this.executeWorkflow(agent, input, userId, run.id, options);
 
       if (result.status === 'completed') {
-        run = this.withResult((await this.runRepo.complete(run.id, result.output, result.files))!, result);
+        run = this.withResult(await this.finalRun(run.id, this.runRepo.complete(run.id, result.output, result.files)), result);
       }
       else {
-        run = (await this.runRepo.fail(run.id, result.error ?? 'Unknown error'))!;
+        run = await this.finalRun(run.id, this.runRepo.fail(run.id, result.error ?? 'Unknown error'));
       }
 
       return run;
     }
     catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
-      run = (await this.runRepo.fail(run.id, errorMessage))!;
+      run = await this.finalRun(run.id, this.runRepo.fail(run.id, errorMessage));
       return run;
     }
   }
@@ -174,15 +174,15 @@ export class WorkflowExecutor {
       const result = await this.executeWorkflow(agent, input, userId, run.id, options);
 
       if (result.status === 'completed') {
-        run = this.withResult((await this.runRepo.complete(run.id, result.output, result.files))!, result);
+        run = this.withResult(await this.finalRun(run.id, this.runRepo.complete(run.id, result.output, result.files)), result);
       }
       else {
-        run = (await this.runRepo.fail(run.id, result.error ?? 'Unknown error'))!;
+        run = await this.finalRun(run.id, this.runRepo.fail(run.id, result.error ?? 'Unknown error'));
       }
     }
     catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
-      run = (await this.runRepo.fail(run.id, errorMessage))!;
+      run = await this.finalRun(run.id, this.runRepo.fail(run.id, errorMessage));
     }
 
     // Roll this run (with its descendants and their usage) up into the parent
@@ -191,6 +191,14 @@ export class WorkflowExecutor {
     }
 
     return run;
+  }
+
+  /**
+   * Final status writes are compare-and-set: when rejected (e.g. the parent run cancelled this
+   * child meanwhile) the run keeps its current status - return it as stored
+   */
+  private async finalRun(runId: string, write: Promise<Run | null>): Promise<Run> {
+    return (await write) ?? (await this.runRepo.findById(runId))!;
   }
 
   /**
