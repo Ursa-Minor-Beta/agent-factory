@@ -72,7 +72,10 @@ export async function executeServerTool(
     path: [...(options.subAgentPath ?? []), nodeId],
   };
   const startedAt = Date.now();
-  options.onToolCallEvent?.({ ...base, status: 'started' });
+  // Resuming a paused call: 'started' was already emitted before the pause
+  if (!pausedRunId) {
+    options.onToolCallEvent?.({ ...base, status: 'started' });
+  }
 
   try {
     const result = toolDef.type === 'builtin'
