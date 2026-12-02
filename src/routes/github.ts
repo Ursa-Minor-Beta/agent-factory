@@ -537,4 +537,57 @@ export async function githubRoutes(app: FastifyInstance) {
       });
     }
   });
+
+  // Get agent content at a specific commit (read-only preview)
+  app.get('/api/agents/:id/github/commits/:sha', {
+    schema: {
+      tags: ['github'],
+      summary: 'Get agent content at a GitHub commit',
+      description: 'Returns the agent snapshot at the given commit without pulling. Sub-agents are resolved through the root agent sync.',
+      security: [{ bearerAuth: [] }, { apiKey: [] }],
+      params: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          sha: { type: 'string' },
+        },
+      },
+      response: {
+        200: {
+          type: 'object',
+          properties: {
+            success: { type: 'boolean' },
+            data: {
+              type: 'object',
+              properties: {
+                sha: { type: 'string' },
+                name: { type: 'string' },
+                description: { type: 'string' },
+                nodes: { type: 'array', items: { type: 'object', additionalProperties: true } },
+                editorData: { type: 'object', additionalProperties: true },
+                settings: { type: 'object', additionalProperties: true },
+              },
+            },
+          },
+        },
+        400: errorSchema,
+        401: errorSchema,
+      },
+    },
+    preHandler: requireAuth,
+  }, async (request, reply) => {
+    const { userId } = request.user as { userId: string };
+    const { id, sha } = request.params as { id: string; sha: string };
+
+    try {
+      const snapshot = await githubSyncService.getAgentAtCommit(userId, id, sha, getDeps());
+      return reply.send({ success: true, data: snapshot });
+    }
+    catch (error) {
+      return reply.status(400).send({
+        success: false,
+        error: { code: 'GET_COMMIT_FAILED', message: error instanceof Error ? error.message : 'Unknown error' },
+      });
+    }
+  });
 }

@@ -451,6 +451,69 @@ export async function listAgentCommits(
   return github.listCommits(client, { owner, repo, path: sync.path, branch: sync.branch });
 }
 
+export interface AgentCommitSnapshot {
+  sha: string;
+  name: string;
+  description?: string;
+  nodes: WorkflowNode[];
+  editorData?: ExportedAgent['editorData'];
+  settings?: ExportedAgent['settings'];
+}
+
+/**
+ * Read an agent's content at a specific commit without modifying anything.
+ * Sub-agents (not linked directly) are resolved through the root sync that includes them.
+ */
+export async function getAgentAtCommit(
+  userId: string,
+  agentId: string,
+  commitSha: string,
+  deps: GitHubSyncDependencies
+): Promise<AgentCommitSnapshot> {
+  const sync = await deps.gitHubSyncRepo.findByEntity(userId, GITHUB_SYNC_ENTITY.AGENT, agentId)
+    ?? (await deps.gitHubSyncRepo.findByAgentInMap(userId, agentId))[0];
+  if (!sync) {
+    throw new Error('Agent is not linked to GitHub');
+  }
+
+  const client = await getGitHubClient(userId, sync.providerName, sync.publicRepo, deps);
+  const { owner, repo } = parseRepo(sync.repository);
+
+  const file = await github.getFile(client, {
+    owner,
+    repo,
+    path: sync.path,
+    branch: sync.branch,
+    ref: commitSha,
+  });
+  if (!file) {
+    throw new Error('File not found at this commit');
+  }
+
+  const exportData = JSON.parse(file.content) as AgentExport;
+  if (!validateExportPackage(exportData)) {
+    throw new Error('Invalid agent export format in GitHub file');
+  }
+
+  const agentIdMap = sync.agentIdMap ?? {};
+  const allAgents: ExportedAgent[] = [exportData.agent, ...exportData.dependencies];
+  const target = sync.entityId === agentId
+    ? exportData.agent
+    : allAgents.find(a => agentIdMap[a.refId] === agentId);
+  if (!target) {
+    throw new Error('Agent does not exist at this commit');
+  }
+
+  return {
+    sha: commitSha,
+    name: target.name,
+    description: target.description,
+    nodes: remapNodeReferences(target.nodes, agentIdMap),
+    editorData: target.editorData,
+    settings: target.settings,
+  };
+}
+
 /**
  * Mark agent as local_ahead when modified locally
  * Also marks parent syncs that include this agent as a dependency
