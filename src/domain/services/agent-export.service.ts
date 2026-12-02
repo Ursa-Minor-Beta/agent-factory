@@ -181,7 +181,11 @@ function topologicalSortAgents(agents: Map<string, Agent>, rootAgentIds: string[
 /**
  * Analyze all agents for export metadata using stringify + regex
  */
-function analyzeAgents(agents: Map<string, Agent>, analysis: ExportAnalysis): void {
+function analyzeAgents(
+  agents: Map<string, Agent>,
+  analysis: ExportAnalysis,
+  collectionWorkspaces: Map<string, Set<string>>
+): void {
   /** Combined pattern for export analysis: secrets, providers, collections, variables */
   const EXPORT_PATTERN = /\{\{secret:(\w+)\}\}|"provider":"([^"]+)"|"collection":"([^"]+)"|\{\{var:(\w+)\}\}/g;
 
@@ -191,12 +195,17 @@ function analyzeAgents(agents: Map<string, Agent>, analysis: ExportAnalysis): vo
     for (const match of agentStr.matchAll(EXPORT_PATTERN)) {
       if (match[1]) {
         analysis.secretNames.add(match[1]);
-      } 
+      }
       else if (match[2] && (PROVIDER_TYPES as readonly string[]).includes(match[2])) {
         analysis.providerTypes.add(match[2] as ProviderType);
-      } 
+      }
       else if (match[3]) {
         analysis.collectionNames.add(match[3]);
+        // Remember which workspaces use this collection, so the schema can be found
+        // even when the collection is scoped to a sub-agent's workspace
+        const scopes = collectionWorkspaces.get(match[3]) ?? new Set<string>();
+        if (agent.workspaceId) scopes.add(agent.workspaceId);
+        collectionWorkspaces.set(match[3], scopes);
       }
       else if (match[4]) {
         analysis.variableNames.add(match[4]);
@@ -269,14 +278,18 @@ async function buildExportParts(
     providerTypes: new Set<ProviderType>(),
   };
 
-  analyzeAgents(agentsMap, analysis);
+  const collectionWorkspaces = new Map<string, Set<string>>();
+  analyzeAgents(agentsMap, analysis, collectionWorkspaces);
 
-  // 4. Load collections (include not-found with just name)
-  const workspaceIds: (string | null)[] = workspaceId ? [workspaceId, null] : [null];
-
+  // 4. Load collections (include not-found with just name).
+  // Search the export workspace first, then workspaces of agents using the collection, then global.
   const collectionNames = Array.from(analysis.collectionNames);
   const schemas = await Promise.all(
-    collectionNames.map((name) => deps.memorySchemaRepo.findByName(userId, name, workspaceIds))
+    collectionNames.map((name) => {
+      const scopes = new Set<string>(workspaceId ? [workspaceId] : []);
+      for (const id of collectionWorkspaces.get(name) ?? []) scopes.add(id);
+      return deps.memorySchemaRepo.findByName(userId, name, [...scopes, null]);
+    })
   );
 
   return {
