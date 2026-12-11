@@ -87,7 +87,7 @@ export class MongoSessionRepository implements ISessionRepository {
     const doc = await SessionModel.findByIdAndUpdate(
       id,
       { $set: data },
-      { new: true }
+      { returnDocument: 'after' }
     );
     return doc ? this.toEntity(doc) : null;
   }
@@ -116,7 +116,7 @@ export class MongoSessionRepository implements ISessionRepository {
     const doc = await SessionModel.findByIdAndUpdate(
       id,
       { $set: { status: 'archived' } },
-      { new: true }
+      { returnDocument: 'after' }
     );
     return doc ? this.toEntity(doc) : null;
   }

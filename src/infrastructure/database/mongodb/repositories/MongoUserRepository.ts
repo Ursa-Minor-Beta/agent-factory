@@ -63,7 +63,7 @@ export class MongoUserRepository implements IUserRepository {
   }
 
   async update(id: string, data: UpdateUserDTO): Promise<User | null> {
-    const doc = await UserModel.findByIdAndUpdate(id, { $set: data }, { new: true });
+    const doc = await UserModel.findByIdAndUpdate(id, { $set: data }, { returnDocument: 'after' });
     return doc ? this.toEntity(doc) : null;
   }
 

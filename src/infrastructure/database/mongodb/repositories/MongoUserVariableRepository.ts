@@ -129,7 +129,7 @@ export class MongoUserVariableRepository implements IUserVariableRepository {
     const doc = await UserVariableModel.findByIdAndUpdate(
       id,
       { $set: updateData },
-      { new: true }
+      { returnDocument: 'after' }
     );
     if (!doc) return null;
     const workspaceName = await this.getWorkspaceName(doc.workspaceId);

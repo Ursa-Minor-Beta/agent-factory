@@ -203,7 +203,7 @@ export class MongoAgentScheduleRepository implements IAgentScheduleRepository {
     if (Object.keys($set).length > 0) update.$set = $set;
     if (Object.keys($unset).length > 0) update.$unset = $unset;
 
-    const doc = await AgentScheduleModel.findByIdAndUpdate(id, update, { new: true, runValidators: true });
+    const doc = await AgentScheduleModel.findByIdAndUpdate(id, update, { returnDocument: 'after', runValidators: true });
     return doc ? this.findById(id) : null;
   }
 

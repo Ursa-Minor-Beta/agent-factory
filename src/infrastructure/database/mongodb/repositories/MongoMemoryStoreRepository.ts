@@ -120,7 +120,7 @@ export class MongoMemoryStoreRepository implements IMemoryStoreRepository {
     const doc = await MemoryRecordModel.findByIdAndUpdate(
       id,
       { $set: data },
-      { new: true }
+      { returnDocument: 'after' }
     );
     return doc ? this.toEntity(doc) : null;
   }

@@ -250,7 +250,7 @@ export class MongoRunRepository implements IRunRepository {
     const doc = await RunModel.findOneAndUpdate(
       { _id: id, status: { $in: RUN_STATUS_TRANSITIONS[to] }, ...extraFilter },
       update,
-      { new: true }
+      { returnDocument: 'after' }
     );
     return doc ? this.toEntity(doc) : null;
   }
@@ -265,7 +265,7 @@ export class MongoRunRepository implements IRunRepository {
       update[`nodeStates.${nodeId}.${key}`] = value;
     }
 
-    const doc = await RunModel.findByIdAndUpdate(id, { $set: update }, { new: true });
+    const doc = await RunModel.findByIdAndUpdate(id, { $set: update }, { returnDocument: 'after' });
     return doc ? this.toEntity(doc) : null;
   }
 
@@ -273,7 +273,7 @@ export class MongoRunRepository implements IRunRepository {
     const doc = await RunModel.findByIdAndUpdate(
       id,
       { $set: { output } },
-      { new: true }
+      { returnDocument: 'after' }
     );
     return doc ? this.toEntity(doc) : null;
   }
@@ -340,7 +340,7 @@ export class MongoRunRepository implements IRunRepository {
           },
         },
       ],
-      { new: true, updatePipeline: true }
+      { returnDocument: 'after', updatePipeline: true }
     );
     return doc ? this.toEntity(doc) : null;
   }
@@ -576,7 +576,7 @@ export class MongoRunRepository implements IRunRepository {
     const doc = await RunModel.findByIdAndUpdate(
       id,
       { $inc: inc },
-      { new: true }
+      { returnDocument: 'after' }
     );
     return doc ? this.toEntity(doc) : null;
   }

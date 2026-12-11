@@ -92,7 +92,7 @@ export class MongoMessageRepository implements IMessageRepository {
     const doc = await MessageModel.findOneAndUpdate(
       { runId: new mongoose.Types.ObjectId(runId), role: 'assistant', status: 'waiting' },
       { $set: set, $unset: unset },
-      { new: true }
+      { returnDocument: 'after' }
     );
     return doc ? this.toEntity(doc) : null;
   }

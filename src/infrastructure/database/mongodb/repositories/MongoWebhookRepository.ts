@@ -99,7 +99,7 @@ export class MongoWebhookRepository implements IWebhookRepository {
     if (data.token !== undefined) updateData.token = data.token;
     if (data.lastTriggeredAt !== undefined) updateData.lastTriggeredAt = data.lastTriggeredAt;
 
-    const doc = await WebhookModel.findByIdAndUpdate(id, { $set: updateData }, { new: true });
+    const doc = await WebhookModel.findByIdAndUpdate(id, { $set: updateData }, { returnDocument: 'after' });
     return doc ? this.toEntity(doc) : null;
   }
 

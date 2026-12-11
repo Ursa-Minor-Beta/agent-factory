@@ -76,7 +76,7 @@ export class MongoWorkspaceRepository implements IWorkspaceRepository {
   }
 
   async update(id: string, data: UpdateWorkspaceDTO): Promise<Workspace | null> {
-    const doc = await WorkspaceModel.findByIdAndUpdate(id, { $set: data }, { new: true });
+    const doc = await WorkspaceModel.findByIdAndUpdate(id, { $set: data }, { returnDocument: 'after' });
     return doc ? this.toEntity(doc) : null;
   }
 

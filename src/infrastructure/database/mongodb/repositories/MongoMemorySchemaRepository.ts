@@ -155,7 +155,7 @@ export class MongoMemorySchemaRepository implements IMemorySchemaRepository {
     const doc = await MemorySchemaModel.findByIdAndUpdate(
       id,
       { $set: updateData },
-      { new: true }
+      { returnDocument: 'after' }
     );
     if (!doc) return null;
     const workspaceName = await this.getWorkspaceName(doc.workspaceId);

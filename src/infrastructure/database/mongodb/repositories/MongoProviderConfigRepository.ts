@@ -179,7 +179,7 @@ export class MongoProviderConfigRepository implements IProviderConfigRepository 
     const doc = await ProviderConfigModel.findByIdAndUpdate(
       id,
       { $set: updateData },
-      { new: true }
+      { returnDocument: 'after' }
     );
     if (!doc) return null;
     const workspaceName = await this.getWorkspaceName(doc.workspaceId);
@@ -210,7 +210,7 @@ export class MongoProviderConfigRepository implements IProviderConfigRepository 
     const doc = await ProviderConfigModel.findByIdAndUpdate(
       id,
       { $set: { isDefault: true } },
-      { new: true }
+      { returnDocument: 'after' }
     );
     if (!doc) return null;
     const workspaceName = await this.getWorkspaceName(doc.workspaceId);

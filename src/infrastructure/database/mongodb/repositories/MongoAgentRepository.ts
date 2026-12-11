@@ -413,7 +413,7 @@ export class MongoAgentRepository implements IAgentRepository {
 
   async update(id: string, data: UpdateAgentDTO): Promise<Agent | null> {
     const update = data.nodes ? { ...data, references: extractAgentReferences(data.nodes) } : data;
-    const doc = await AgentModel.findByIdAndUpdate(id, { $set: update }, { new: true });
+    const doc = await AgentModel.findByIdAndUpdate(id, { $set: update }, { returnDocument: 'after' });
     return doc ? this.toEntity(doc) : null;
   }
 

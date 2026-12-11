@@ -130,7 +130,7 @@ export class MongoUserSecretRepository implements IUserSecretRepository {
     const doc = await UserSecretModel.findByIdAndUpdate(
       id,
       { $set: updateData },
-      { new: true }
+      { returnDocument: 'after' }
     );
     if (!doc) return null;
     const workspaceName = await this.getWorkspaceName(doc.workspaceId);

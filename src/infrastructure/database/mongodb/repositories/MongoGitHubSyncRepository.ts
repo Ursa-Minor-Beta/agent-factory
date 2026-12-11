@@ -92,7 +92,7 @@ export class MongoGitHubSyncRepository implements IGitHubSyncRepository {
   }
 
   async update(id: string, data: UpdateGitHubSyncDTO): Promise<GitHubSync | null> {
-    const doc = await GitHubSyncModel.findByIdAndUpdate(id, { $set: data }, { new: true });
+    const doc = await GitHubSyncModel.findByIdAndUpdate(id, { $set: data }, { returnDocument: 'after' });
     return doc ? this.toEntity(doc) : null;
   }
 
