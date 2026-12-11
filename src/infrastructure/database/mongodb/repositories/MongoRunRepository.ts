@@ -340,7 +340,7 @@ export class MongoRunRepository implements IRunRepository {
           },
         },
       ],
-      { new: true }
+      { new: true, updatePipeline: true }
     );
     return doc ? this.toEntity(doc) : null;
   }
