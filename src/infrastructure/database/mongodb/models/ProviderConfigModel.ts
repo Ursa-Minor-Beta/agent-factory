@@ -12,7 +12,7 @@ export interface ProviderConfigDocument extends Document {
     apiKey?: string;
     baseUrl?: string;
   };
-  workspaceId?: mongoose.Types.ObjectId;
+  workspaceId?: mongoose.Types.ObjectId | null;
   createdAt: Date;
   updatedAt: Date;
 }

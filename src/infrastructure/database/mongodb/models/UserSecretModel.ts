@@ -6,7 +6,7 @@ export interface UserSecretDocument extends Document {
   name: string;
   encryptedValue: string;
   description?: string;
-  workspaceId?: mongoose.Types.ObjectId;
+  workspaceId?: mongoose.Types.ObjectId | null;
   createdAt: Date;
   updatedAt: Date;
 }

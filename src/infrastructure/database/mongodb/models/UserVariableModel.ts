@@ -6,7 +6,7 @@ export interface UserVariableDocument extends Document {
   name: string;
   value: string;
   description?: string;
-  workspaceId?: mongoose.Types.ObjectId;
+  workspaceId?: mongoose.Types.ObjectId | null;
   createdAt: Date;
   updatedAt: Date;
 }

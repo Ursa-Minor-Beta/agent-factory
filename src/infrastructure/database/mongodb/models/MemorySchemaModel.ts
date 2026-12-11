@@ -17,7 +17,7 @@ export interface MemorySchemaDocument extends Document {
   name: string;
   description: string | null;
   fields: MemorySchemaFieldDocument[];
-  workspaceId?: mongoose.Types.ObjectId;
+  workspaceId?: mongoose.Types.ObjectId | null;
   createdAt: Date;
   updatedAt: Date;
 }

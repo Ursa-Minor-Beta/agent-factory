@@ -11,7 +11,7 @@ export interface AgentScheduleDocument extends Document {
   _id: mongoose.Types.ObjectId;
   userId: mongoose.Types.ObjectId;
   agentId: mongoose.Types.ObjectId;
-  workspaceId?: mongoose.Types.ObjectId;
+  workspaceId?: mongoose.Types.ObjectId | null;
   name: string;
   description?: string;
   enabled: boolean;
