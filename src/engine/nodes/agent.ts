@@ -5,7 +5,7 @@ import type { Run } from '../../domain/entities/Run.js';
 import { WorkflowExecutor, subAgentOptions } from '../executor.js';
 import { RunSuspended } from '../suspend.js';
 import { resolveRunOutput } from '../../utils/node-ref.js';
-import { interpolateDeep } from './interpolate.js';
+import { interpolate, interpolateDeep } from './interpolate.js';
 import { extractAndStoreFiles } from './file-helper.js';
 
 interface AgentNodeData {
@@ -58,6 +58,12 @@ export class AgentNode extends BaseNode {
       throw new Error('Agent node requires agentId in data');
     }
 
+    // agentId may be a template, e.g. "{{node:js-1.output}}"
+    const agentId = interpolate(data.agentId, { context }).trim();
+    if (!/^[0-9a-f]{24}$/i.test(agentId)) {
+      throw new Error(`Invalid agentId: "${agentId}"`);
+    }
+
     if (!options.agentRepo || !options.runRepo) {
       throw new Error('Agent node requires agentRepo and runRepo in options');
     }
@@ -68,25 +74,25 @@ export class AgentNode extends BaseNode {
 
     // Check for circular call
     const callStack = options.callStack ?? new Set<string>();
-    if (callStack.has(data.agentId)) {
-      const chain = [...callStack, data.agentId].join(' → ');
+    if (callStack.has(agentId)) {
+      const chain = [...callStack, agentId].join(' → ');
       throw new Error(`Circular agent call detected: ${chain}`);
     }
 
     // Load the target agent
-    const targetAgent = await options.agentRepo.findById(data.agentId);
+    const targetAgent = await options.agentRepo.findById(agentId);
     if (!targetAgent) {
-      throw new Error(`Agent not found: ${data.agentId}`);
+      throw new Error(`Agent not found: ${agentId}`);
     }
 
     // Permission check - agent must belong to same user
     if (targetAgent.userId !== options.userId) {
-      throw new Error(`Access denied to agent: ${data.agentId}`);
+      throw new Error(`Access denied to agent: ${agentId}`);
     }
 
     // Create new call stack with this agent
     const newCallStack = new Set(callStack);
-    newCallStack.add(data.agentId);
+    newCallStack.add(agentId);
 
     // Build sub-agent input(s) from field templates.
     // An array (literal or template resolving to an array) runs the agent once per item.
